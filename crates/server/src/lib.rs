@@ -68,6 +68,7 @@ pub fn router(state: AppState) -> Router {
                 .put(api::update_sync)
                 .delete(api::delete_sync),
         )
+        .route("/syncs/{id}/check", post(api::check_sync))
         .route("/syncs/{id}/pause", post(api::pause_sync))
         .route("/syncs/{id}/resume", post(api::resume_sync))
         .route("/syncs/{id}/resync", post(api::resync_sync))

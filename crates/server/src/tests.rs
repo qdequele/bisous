@@ -48,6 +48,8 @@ struct Probe {
     teardown_delay_ms: AtomicU64,
     /// The config of the last source the engine opened.
     last_opened: std::sync::Mutex<Option<Value>>,
+    /// The sync id, config and first collection of the last source checked.
+    last_checked: std::sync::Mutex<Option<(String, Value, String)>>,
     /// The configs torn down, in order.
     torn_down: std::sync::Mutex<Vec<Value>>,
     /// What `retention` answers (every source), and whether it fails.
@@ -64,6 +66,7 @@ struct FakeSources(Arc<Probe>);
 /// (open fails with that configuration text).
 struct FakeSource {
     probe: Arc<Probe>,
+    sync_id: String,
     config: Value,
     collection: String,
     lag: Option<meili_connect_core::LagReporter>,
@@ -87,7 +90,7 @@ impl SourceFactory for FakeSources {
 
     fn build(
         &self,
-        _sync_id: &str,
+        sync_id: &str,
         spec: &SourceSpec,
         streams: &[StreamMapping],
     ) -> Result<Box<dyn Source>, SourceError> {
@@ -96,6 +99,7 @@ impl SourceFactory for FakeSources {
         }
         Ok(Box::new(FakeSource {
             probe: Arc::clone(&self.0),
+            sync_id: sync_id.to_owned(),
             config: spec.config.clone(),
             collection: streams
                 .first()
@@ -122,6 +126,11 @@ impl Source for FakeSource {
         if let Some(e) = self.config.get("check_error").and_then(Value::as_str) {
             return Err(SourceError::Transient(e.to_owned()));
         }
+        *self.probe.last_checked.lock().unwrap() = Some((
+            self.sync_id.clone(),
+            self.config.clone(),
+            self.collection.clone(),
+        ));
         let mut r = CheckReport::default();
         r.push("connect", CheckStatus::Ok, "connected");
         if self.config.get("healthy").is_none() {
@@ -1154,6 +1163,42 @@ async fn check_and_discover_store_nothing_and_time_out() {
         (status, body["code"].as_str()),
         (StatusCode::UNPROCESSABLE_ENTITY, Some("source_config"))
     );
+}
+
+/// A saved sync is checked as it runs: under its own id (the names derived
+/// from it are the sync's), with its stored secrets and its mappings. Only
+/// its tenant may ask, nothing is stored and no secret comes back.
+#[tokio::test]
+async fn a_saved_sync_is_checked_with_its_stored_source_and_mappings() {
+    let a = app(locked());
+    let id = create(&a, &lab("team-a"), "held").await;
+    let uri = format!("/syncs/{id}/check");
+    let before = a.store.get_sync(Some("team-a"), &id).await.unwrap();
+
+    let (status, body) = call(&a.router, "POST", &uri, &lab("team-a"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["passed"], false, "{body}");
+    assert_eq!(body["items"][1]["name"], "wal_level", "{body}");
+    assert_no_secret(&body);
+    let (checked_id, config, collection) = a.probe.last_checked.lock().unwrap().clone().unwrap();
+    assert_eq!(checked_id, id);
+    assert_eq!(config["password"], SECRET_MARK, "the stored secret");
+    assert_eq!(collection, "public.items");
+    let after = a.store.get_sync(Some("team-a"), &id).await.unwrap();
+    assert_eq!(format!("{before:?}"), format!("{after:?}"));
+
+    // Another tenant's sync and an unknown one are the same 404.
+    for (uri, headers) in [
+        (uri.clone(), lab("team-b")),
+        ("/syncs/nope/check".to_owned(), lab("team-a")),
+    ] {
+        let (status, body) = call(&a.router, "POST", &uri, &headers, None).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::NOT_FOUND, Some("not_found")),
+            "{uri}"
+        );
+    }
 }
 
 /// The setup UI tests the connection before the tables are picked: a check

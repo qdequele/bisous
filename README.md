@@ -237,6 +237,20 @@ curl -s -X POST $API/syncs/$ID/resync  -H "$AUTH"   # full rebuild through shado
 curl -s -X POST $API/syncs/$ID/release -H "$AUTH"   # apply the TRUNCATE / mass delete that held it
 ```
 
+### Check a saved sync
+
+```bash
+curl -s -X POST $API/syncs/$ID/check -H "$AUTH" | jq
+# {"passed": false, "items": [..., {"name": "publication", "status": "failed", "message": "publication p does not cover public.orders: ..."}]}
+```
+
+The checks of `POST /sources/check`, run as the sync runs: with its stored
+source (no secret to send again), its mappings and its own id, so the
+replication slot and the publication checked are the sync's. This is the
+check to run on a sync held on its source (`reason` `source_config`,
+`source_auth` or `source_unreachable`): the failed items say what the origin
+refuses. It stores nothing and leaves the sync as it is.
+
 ### Delete
 
 ```bash

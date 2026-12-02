@@ -236,6 +236,12 @@ engine sends it (it does since the schema has `syncStateData`).
 }
 ```
 
+A tenant's `message` is coarse on purpose (no host, nothing the origin
+sent). For a source hold (`source_config`, `source_auth`,
+`source_unreachable`) the detail is one call away: `POST /syncs/{id}/check`
+runs the source checks as that sync (stored secrets, mappings, its own slot
+and publication) and its failed items say what the origin refuses.
+
 ## Sync health event
 
 One `sync.health_changed` event when a tenant's sync gets dangerous for its

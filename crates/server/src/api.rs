@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use meili_connect_core::{
-    MeiliDestination, Source, SourceSpec, StreamMapping, SyncPhase, SyncSpec,
+    MeiliDestination, Source, SourceFactory, SourceSpec, StreamMapping, SyncPhase, SyncSpec,
 };
 use meili_connect_store::{DeadLetterPage, Lane, StoredSync, SyncRow};
 use serde::{Deserialize, Serialize};
@@ -163,6 +163,41 @@ pub async fn check_source(
     let _slot = state.probes.try_acquire(scope.tenant())?;
     let report = tokio::time::timeout(state.probe_timeout, async {
         let mut source = probe_source(&state, &req, &scope).await?;
+        source.check().await.map_err(|e| source_error(&e))
+    })
+    .await
+    .map_err(|_| probe_timeout(&state))??;
+    Ok(Json(json!({
+        "passed": report.passed(),
+        "items": report.items,
+    })))
+}
+
+/// The pre-flight checks of a saved sync, as the sync runs: its stored
+/// source (secrets included), its mappings and its own id, so the names
+/// derived from it (a Postgres slot, a managed publication) are the sync's.
+/// What a sync held on its source is refused for shows here.
+pub async fn check_sync(
+    State(state): State<AppState>,
+    scope: Scope,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let SyncRow::Readable(stored) = owned(&state, &scope, &id).await? else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "sync_unreadable",
+            UNREADABLE,
+        ));
+    };
+    let _slot = state.probes.try_acquire(scope.tenant())?;
+    let spec = &stored.spec;
+    let report = tokio::time::timeout(state.probe_timeout, async {
+        // Unvetted: `check` vets the endpoints before it connects.
+        let mut source = state
+            .manager
+            .guarded_sources(spec)
+            .build(&spec.id, &spec.source, &spec.streams)
+            .map_err(|e| source_error(&e))?;
         source.check().await.map_err(|e| source_error(&e))
     })
     .await
