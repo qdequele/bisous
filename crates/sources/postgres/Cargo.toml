@@ -27,7 +27,7 @@ tempfile = "3"
 tokio-postgres = "0.7"
 tokio-postgres-rustls = { version = "0.14", features = ["ring"] }
 url = "2"
-webpki-roots = "0.26"
+webpki-roots = "1"
 
 [dev-dependencies]
 rand.workspace = true

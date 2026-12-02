@@ -20,7 +20,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PREFIX="mc-e2e-$$"
 WORK="$(mktemp -d -t mc-e2e.XXXXXX)"
-MEILI_IMAGE="${MEILI_IMAGE:-getmeili/meilisearch:v1.54.3}"
+MEILI_IMAGE="${MEILI_IMAGE:-getmeili/meilisearch:v1.59.0}"
 PG_IMAGE="${PG_IMAGE:-postgres:17}"
 MONGO_IMAGE="${MONGO_IMAGE:-mongo:8}"
 MEILI_KEY="e2e-master-key-0123456789"

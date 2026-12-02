@@ -34,7 +34,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use meili_connect_core::{SourceKind, SourceSpec};
 use meili_connect_store::SecretKey;
 use serde_json::{Value, json};
@@ -67,7 +67,7 @@ impl ExternalIds {
 
     /// The external ID of `tenant`'s DynamoDB roles.
     pub fn for_tenant(&self, tenant: &str) -> String {
-        let mut mac = match <Hmac<Sha256> as Mac>::new_from_slice(&self.key) {
+        let mut mac = match <Hmac<Sha256> as KeyInit>::new_from_slice(&self.key) {
             Ok(m) => m,
             Err(_) => unreachable!("HMAC accepts keys of any length"),
         };

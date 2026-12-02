@@ -230,6 +230,14 @@ All notable changes to meili-connect are listed here. The format follows
     the first sync on (the Lab's `lab-connect` key has both). A key with
     `indexes.create` only could create indexes before; it is now refused at
     creation.
+- Dependencies upgraded: reqwest 0.13, RustCrypto `sha2` 0.11, `hmac` 0.13
+  and `chacha20poly1305` 0.11, `rand` 0.10, `base64` 0.23, `webpki-roots` 1,
+  the AWS SDK and MongoDB driver patch releases, and the lockfile. The HTTP
+  client (the Meilisearch sink, the Lab, Tinybird) now verifies TLS
+  certificates against the operating system's trust store instead of a
+  bundled Mozilla list; the image already ships `ca-certificates`. Sealed
+  specs are unchanged on disk. rdkafka stays on 0.39 (librdkafka 2.12). CI
+  actions and the compose / e2e Meilisearch image (v1.59.0) were bumped.
 
 ### Fixed
 

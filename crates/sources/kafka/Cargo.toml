@@ -16,6 +16,11 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 base64.workspace = true
+# Held at rdkafka 0.39 with rdkafka-sys 4.10.0+2.12.1 (librdkafka 2.12) in
+# Cargo.lock: librdkafka 2.16 reports AllBrokersDown to the consumer at once,
+# so the stream returns a transient error instead of waiting while brokers are
+# unreachable (`snapshot_and_stream_return_ok_promptly_on_cancel`). Decide how
+# to classify it before upgrading.
 rdkafka = { version = "0.39", default-features = false, features = ["tokio", "cmake-build", "ssl-vendored", "libz-static", "zstd"] }
 
 [dev-dependencies]
