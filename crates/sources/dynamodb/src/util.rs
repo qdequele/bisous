@@ -3,7 +3,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use meili_connect_core::{EventSender, SourceEvent};
-use rand::Rng;
+use rand::RngExt as _;
 use tokio_util::sync::CancellationToken;
 
 /// Send one event. `false` when cancelled or the engine went away.

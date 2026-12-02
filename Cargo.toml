@@ -37,19 +37,19 @@ meili-connect-source-planetscale = { path = "crates/sources/planetscale", versio
 
 async-trait = "0.1"
 axum = "0.8"
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 futures = "0.3"
 hex = "0.4"
-hmac = "0.12"
+hmac = "0.13"
 http-body-util = "0.1"
-rand = "0.9"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "stream"] }
+rand = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "gzip", "stream", "query"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
-sha2 = "0.10"
+sha2 = "0.11"
 subtle = "2"
 thiserror = "2"
 tower = { version = "0.5", features = ["util"] }

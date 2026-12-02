@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use meili_connect_store::{LabOutbox, RetryBackoff, UsageLedger};
 use serde_json::Value;
 use sha2::Sha256;
@@ -62,7 +62,7 @@ pub fn next_wait(interval: Duration, failures: u32) -> Duration {
 
 /// `sha256=<hex HMAC-SHA256(secret, "{timestamp}.{body}")>`.
 pub fn sign(secret: &[u8], timestamp: u64, body: &[u8]) -> String {
-    let mut mac = match <Hmac<Sha256> as Mac>::new_from_slice(secret) {
+    let mut mac = match <Hmac<Sha256> as KeyInit>::new_from_slice(secret) {
         Ok(m) => m,
         // HMAC accepts keys of any length; this branch cannot run.
         Err(_) => return String::new(),

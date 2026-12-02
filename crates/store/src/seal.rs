@@ -7,9 +7,9 @@
 use base64::Engine as _;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit as MacKeyInit, Mac};
 use meili_connect_core::{Secret, StoreError, SyncSpec};
-use rand::RngCore;
+use rand::Rng as _;
 use sha2::Sha256;
 
 /// Env var the caller reads the key from.
@@ -65,7 +65,7 @@ impl SecretKey {
     /// (HMAC-SHA256 under a fixed prefix). Each use has its own label, so
     /// a derived key is never the sealing key nor another use's key.
     pub fn derive_subkey(&self, label: &str) -> [u8; KEY_LEN] {
-        let mut mac = match <Hmac<Sha256> as Mac>::new_from_slice(&self.0) {
+        let mut mac = match <Hmac<Sha256> as MacKeyInit>::new_from_slice(&self.0) {
             Ok(m) => m,
             Err(_) => unreachable!("HMAC accepts keys of any length"),
         };
@@ -75,7 +75,7 @@ impl SecretKey {
     }
 
     fn cipher(&self) -> ChaCha20Poly1305 {
-        ChaCha20Poly1305::new(Key::from_slice(&self.0))
+        ChaCha20Poly1305::new(&Key::from(self.0))
     }
 
     /// Seal arbitrary bytes.
@@ -84,7 +84,7 @@ impl SecretKey {
         rand::rng().fill_bytes(&mut nonce_bytes);
         let ciphertext = self
             .cipher()
-            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+            .encrypt(&Nonce::from(nonce_bytes), plaintext)
             .map_err(|_| StoreError::Fatal("sealing failed".into()))?;
         let mut out = Vec::with_capacity(1 + NONCE_LEN + ciphertext.len());
         out.push(VERSION);
@@ -108,13 +108,13 @@ impl SecretKey {
             return Err(StoreError::Fatal("sealed value is truncated".into()));
         }
         let (nonce, ciphertext) = rest.split_at(NONCE_LEN);
-        self.cipher()
-            .decrypt(Nonce::from_slice(nonce), ciphertext)
-            .map_err(|_| {
-                StoreError::Fatal(format!(
-                    "cannot unseal: wrong {SECRET_KEY_ENV} or tampered value"
-                ))
-            })
+        let nonce = Nonce::try_from(nonce)
+            .map_err(|_| StoreError::Fatal("sealed value is truncated".into()))?;
+        self.cipher().decrypt(&nonce, ciphertext).map_err(|_| {
+            StoreError::Fatal(format!(
+                "cannot unseal: wrong {SECRET_KEY_ENV} or tampered value"
+            ))
+        })
     }
 
     /// Serialize and seal a whole spec.
