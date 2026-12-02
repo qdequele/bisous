@@ -40,6 +40,7 @@ pub const ROUTES: &[RouteSpec] = &[
     auth("GET", "/syncs/{id}"),
     auth("PUT", "/syncs/{id}"),
     auth("DELETE", "/syncs/{id}"),
+    auth("POST", "/syncs/{id}/check"),
     auth("POST", "/syncs/{id}/pause"),
     auth("POST", "/syncs/{id}/resume"),
     auth("POST", "/syncs/{id}/resync"),

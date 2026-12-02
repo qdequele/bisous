@@ -51,6 +51,12 @@ All notable changes to meili-connect are listed here. The format follows
 
 ### Added
 
+- `POST /syncs/{id}/check`: the pre-flight checks of a saved sync, run as
+  the sync runs (its stored source with its secrets, its mappings, its own
+  replication slot and publication names). A sync held on its source said
+  "run the source check for details", but `POST /sources/check` needs the
+  secrets again and checks a new sync's names, so it could pass while the
+  sync stayed held. Stores nothing and leaves the sync as it is.
 - `GET /syncs/{id}/status` (and the answer of every sync action) carries
   `reason`: the stable code of `message` while the sync is paused,
   source-paused, held or failed (`destination_auth`, `source_config`,
