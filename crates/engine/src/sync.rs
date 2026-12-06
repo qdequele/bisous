@@ -303,6 +303,7 @@ pub async fn run_sync_monitored(
         resyncing: false,
         resync_reason: None,
         filling: Vec::new(),
+        dropped: Vec::new(),
         updated_at: Utc::now(),
     });
     let live = spec
@@ -544,6 +545,7 @@ impl Runner<'_> {
         }
 
         let opened = guarded(self.cancel, source.open(resume.clone())).await?;
+        self.note_dropped(source.dropped()).await?;
         let (acks, acks_rx) = ack_channel();
         match opened {
             Opened::Fresh { start } => {
@@ -595,6 +597,41 @@ impl Runner<'_> {
         streamed.map(|_| ())
     }
 
+    /// Records what `open` found gone from the origin
+    /// (`SyncState::dropped`). The sync goes on with the other collections;
+    /// a sync that never completed a first copy has nothing to keep, so a
+    /// missing collection there is a mistake in the spec and stops it.
+    async fn note_dropped(&mut self, mut dropped: Vec<String>) -> Result<(), Halt> {
+        dropped.sort();
+        dropped.dedup();
+        if !dropped.is_empty() && self.state.checkpoint.is_none() {
+            return Err(SourceError::Config(format!(
+                "mapped {} not found at the origin: {}. Map only what exists",
+                if dropped.len() == 1 {
+                    "collection"
+                } else {
+                    "collections"
+                },
+                dropped.join(", ")
+            ))
+            .into());
+        }
+        if dropped == self.state.dropped {
+            return Ok(());
+        }
+        if dropped.is_empty() {
+            info!(sync_id = %self.spec.id, "no mapped collection is missing at the origin any more");
+        } else {
+            warn!(
+                sync_id = %self.spec.id,
+                dropped = ?dropped,
+                "mapped collections are gone from the origin: streaming the others, their \
+                 indexes are kept as they are"
+            );
+        }
+        self.update(move |s| s.dropped = dropped).await
+    }
+
     /// Prepares the targets (shadow indexes for live indexes that hold
     /// data, the live index itself when it is empty or when an interrupted
     /// snapshot of this sync was filling it), runs the snapshot when the
@@ -617,7 +654,14 @@ impl Runner<'_> {
         // The live indexes this snapshot writes to directly because they hold
         // nothing that is not this sync's own (`SyncState::filling`).
         let mut filling: Vec<String> = Vec::new();
-        for live in self.live.clone() {
+        for (live, mapping) in self.live.clone().into_iter().zip(&self.spec.streams) {
+            if self.state.dropped.contains(&mapping.collection) {
+                // Gone from the origin: the snapshot sends nothing for it.
+                // Its index keeps the documents it has, never emptied or
+                // replaced by an empty shadow.
+                targets.push(live);
+                continue;
+            }
             let populated = snapshot
                 && guarded(self.cancel, sink.document_count(&live.uid))
                     .await?

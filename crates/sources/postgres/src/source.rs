@@ -103,6 +103,9 @@ pub struct PostgresSource {
     /// open, the resume checkpoint otherwise.
     start: Option<Lsn>,
     lag: Option<LagReporter>,
+    /// Mapped tables the last open found gone (`Source::dropped`): taken
+    /// out of `targets`, so nothing else sees them.
+    dropped: Vec<String>,
 }
 
 impl std::fmt::Debug for PostgresSource {
@@ -150,6 +153,7 @@ impl PostgresSource {
             pending: None,
             start: None,
             lag: None,
+            dropped: Vec::new(),
         }
     }
 
@@ -192,12 +196,26 @@ impl PostgresSource {
             .ok_or_else(|| SourceError::Fatal("postgres connection unavailable".into()))
     }
 
-    /// Catalog rows of the mapped tables; Config error when one is missing
-    /// or has no usable key.
+    /// Catalog rows of the mapped tables; Config error when one has no
+    /// usable key, or when none of them exists. A mapped table that no
+    /// longer exists (dropped since the sync started) is taken out of
+    /// `targets` and reported by `Source::dropped`: the sync goes on with
+    /// the others.
     async fn mapped_tables(&mut self) -> Result<Vec<TableInfo>, SourceError> {
         self.connect().await?;
         let list = self.table_list();
         let found = catalog::tables(self.db()?, self.version, Some(&list)).await?;
+        let (present, gone) = split_dropped(std::mem::take(&mut self.targets), &found);
+        if present.is_empty() {
+            let names: Vec<String> = gone.iter().map(Target::canonical).collect();
+            self.targets = gone;
+            return Err(SourceError::Config(format!(
+                "none of the mapped tables exists: {}",
+                names.join(", ")
+            )));
+        }
+        self.targets = present;
+        self.dropped = gone.into_iter().map(|t| t.name).collect();
         let mut keys = KeyColumns::new();
         for t in &self.targets {
             let canonical = t.canonical();
@@ -594,6 +612,18 @@ impl PostgresSource {
     }
 }
 
+/// The mapped tables the catalog still has, and those it does not.
+pub(crate) fn split_dropped(
+    targets: Vec<Target>,
+    found: &[TableInfo],
+) -> (Vec<Target>, Vec<Target>) {
+    targets.into_iter().partition(|t| {
+        found
+            .iter()
+            .any(|f| f.schema == t.schema && f.table == t.table)
+    })
+}
+
 /// See [`PostgresSource::ownership`]. `None`: nothing by that name.
 pub(crate) struct Ownership {
     pub(crate) publication: Option<bool>,
@@ -654,6 +684,10 @@ impl Source for PostgresSource {
 
     async fn check(&mut self) -> Result<CheckReport, SourceError> {
         crate::check::run(self).await
+    }
+
+    fn dropped(&self) -> Vec<String> {
+        self.dropped.clone()
     }
 
     async fn discover(&mut self) -> Result<Vec<CollectionInfo>, SourceError> {

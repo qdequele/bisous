@@ -11,7 +11,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use meili_connect_core::{
-    MeiliDestination, Source, SourceFactory, SourceSpec, StreamMapping, SyncPhase, SyncSpec,
+    CheckReport, CheckStatus, MeiliDestination, Source, SourceFactory, SourceSpec, StreamMapping,
+    SyncPhase, SyncSpec,
 };
 use meili_connect_store::{DeadLetterPage, Lane, StoredSync, SyncRow};
 use serde::{Deserialize, Serialize};
@@ -202,10 +203,41 @@ pub async fn check_sync(
     })
     .await
     .map_err(|_| probe_timeout(&state))??;
+    let dropped = state
+        .state_store()
+        .load(&id)
+        .await?
+        .map(|s| s.dropped)
+        .unwrap_or_default();
+    let report = flag_dropped(report, &dropped);
     Ok(Json(json!({
         "passed": report.passed(),
         "items": report.items,
     })))
+}
+
+/// The failed lines of a saved sync's check about a collection the sync
+/// found dropped (`SyncState::dropped`): warnings, since the sync streams
+/// the others. A line is about a collection when its name ends with it, as
+/// the connectors name them (`table public.items`), or with its unqualified
+/// form for a collection mapped without its schema.
+pub(crate) fn flag_dropped(mut report: CheckReport, dropped: &[String]) -> CheckReport {
+    for item in &mut report.items {
+        if item.status != CheckStatus::Failed {
+            continue;
+        }
+        let Some(collection) = dropped.iter().find(|c| {
+            item.name.ends_with(&format!(" {c}")) || item.name.ends_with(&format!(".{c}"))
+        }) else {
+            continue;
+        };
+        item.status = CheckStatus::Warning;
+        item.message = format!(
+            "dropped at the origin: the sync streams the others and keeps the index of \
+             {collection} as it is, with the documents it had. Remove it from the sync"
+        );
+    }
+    report
 }
 
 pub async fn discover_source(
@@ -552,6 +584,9 @@ async fn status_json(state: &AppState, scope: &Scope, id: &str) -> ApiResult<Val
         "reason": crate::reason::for_phase(phase, message).map(crate::reason::Reason::code),
         "has_checkpoint": saved.as_ref().is_some_and(|s| s.checkpoint.is_some()),
         "resyncing": saved.as_ref().is_some_and(|s| s.resyncing),
+        // Mapped collections gone from the origin (a dropped table): the
+        // sync streams the others and keeps their indexes as they are.
+        "dropped_collections": saved.as_ref().map(|s| s.dropped.clone()).unwrap_or_default(),
         "updated_at": saved.as_ref().map(|s| s.updated_at),
         "running": live.as_ref().is_some_and(|s| s.running),
         "consecutive_failures": live.as_ref().map_or(0, |s| s.consecutive_failures),

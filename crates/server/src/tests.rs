@@ -1635,6 +1635,72 @@ async fn a_put_keeps_the_indexes_an_interrupted_first_copy_was_filling() {
     assert!(filling().await.is_empty());
 }
 
+/// A table the source found dropped is flagged: listed on the status, and
+/// its failed line in the sync's check is a warning that says what to do.
+/// The same table is still a failure in the check of a sync to be (nothing
+/// tells a drop from a typo there).
+#[tokio::test]
+async fn a_dropped_table_is_flagged_on_the_status_and_the_check() {
+    let a = app(locked());
+    let mut body = sync_body("dropped");
+    body["source"]["config"]["healthy"] = json!(true);
+    body["streams"] = json!([{"collection": "public.missing", "index": "items"}]);
+    let (status, created) = call(&a.router, "POST", "/syncs", &lab("t1"), Some(body.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let (status, _) = call(
+        &a.router,
+        "POST",
+        &format!("/syncs/{id}/pause"),
+        &lab("t1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let status_uri = format!("/syncs/{id}/status");
+    let (_, before) = call(&a.router, "GET", &status_uri, &lab("t1"), None).await;
+    assert_eq!(before["dropped_collections"], json!([]), "{before}");
+
+    // What the engine records once the source says the table is gone.
+    let mut state = a.state.state_store().load(&id).await.unwrap().unwrap();
+    state.dropped = vec!["public.missing".into()];
+    a.state.state_store().save(&state).await.unwrap();
+
+    let (_, after) = call(&a.router, "GET", &status_uri, &lab("t1"), None).await;
+    assert_eq!(
+        after["dropped_collections"],
+        json!(["public.missing"]),
+        "{after}"
+    );
+
+    let (status, report) = call(
+        &a.router,
+        "POST",
+        &format!("/syncs/{id}/check"),
+        &lab("t1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let line = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "table public.missing")
+        .cloned()
+        .unwrap_or_else(|| panic!("no line for the table: {report}"));
+    assert_eq!(line["status"], "warning", "{report}");
+    let message = line["message"].as_str().unwrap();
+    assert!(message.contains("Remove it from the sync"), "{message}");
+    assert_eq!(report["passed"], true, "{report}");
+
+    // A sync to be: still a failure.
+    let probe = json!({"source": body["source"], "streams": body["streams"]});
+    let (status, report) = call(&a.router, "POST", "/sources/check", &lab("t1"), Some(probe)).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["passed"], false, "{report}");
+}
+
 // ------------------------------------------------------------- quotas
 
 #[tokio::test]
