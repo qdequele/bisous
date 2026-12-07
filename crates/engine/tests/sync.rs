@@ -781,6 +781,7 @@ fn interrupted_resync(reason: ResyncReason) -> SyncState {
         resyncing: true,
         resync_reason: Some(reason),
         filling: Vec::new(),
+        dropped: Vec::new(),
         updated_at: chrono::Utc::now(),
     }
 }
@@ -820,6 +821,7 @@ fn a_state_saved_before_the_reason_existed_still_reads() {
     let state: SyncState = serde_json::from_value(old).expect("old state");
     assert_eq!(state.resync_reason, None);
     assert!(state.filling.is_empty());
+    assert!(state.dropped.is_empty());
 }
 
 // ------------------------------------------- a first copy that is interrupted
@@ -836,6 +838,7 @@ fn interrupted_first_copy(phase: SyncPhase, message: Option<&str>) -> SyncState 
         resyncing: false,
         resync_reason: None,
         filling: vec![INDEX.into()],
+        dropped: Vec::new(),
         updated_at: chrono::Utc::now(),
     }
 }
@@ -1089,4 +1092,129 @@ async fn an_index_that_held_documents_before_the_sync_is_never_emptied() {
         h.store.inner().history.iter().all(|s| s.filling.is_empty()),
         "not an index this sync fills from empty"
     );
+}
+
+// ------------------------------------------------- a mapped table is dropped
+
+const LISTS: &str = "public.lists";
+const LISTS_INDEX: &str = "lists";
+
+/// `spec()` plus a second stream, `public.lists` into `lists`.
+fn two_tables() -> SyncSpec {
+    let mut spec = spec();
+    let mut lists = spec.streams[0].clone();
+    lists.collection = LISTS.into();
+    lists.index = LISTS_INDEX.into();
+    spec.streams.push(lists);
+    spec
+}
+
+fn list_row(id: i64) -> meili_connect_core::Change {
+    let mut change = upsert(id, json!({"name": format!("l{id}")}));
+    change.collection = LISTS.into();
+    change
+}
+
+/// Both tables copied and streaming, then stopped.
+async fn synced_two_tables(h: &Harness) {
+    seed_rows(h, 1..=2);
+    h.origin.seed(vec![list_row(1), list_row(2)]);
+    let (cancel, handle) = spawn(h, two_tables(), options());
+    wait_synced(h).await;
+    wait_for("lists copied", 5, || h.sink.docs(LISTS_INDEX).len() == 2).await;
+    stop(cancel, handle).await;
+}
+
+fn dropped_state(h: &Harness) -> Vec<String> {
+    h.store
+        .state(SYNC_ID)
+        .map(|s| s.dropped)
+        .unwrap_or_default()
+}
+
+/// A table dropped at the origin is flagged on the sync, which keeps
+/// streaming the others: no resync, no hold, and the dropped table's index
+/// keeps the documents it had.
+#[tokio::test]
+async fn a_dropped_table_is_flagged_and_the_others_keep_streaming() {
+    let h = Harness::new();
+    synced_two_tables(&h).await;
+
+    h.origin.state().dropped = vec![LISTS.into()];
+    h.origin.tx(vec![upsert(3, json!({"name": "p3"}))]);
+    let (cancel, handle) = spawn(&h, two_tables(), options());
+    wait_synced(&h).await;
+    wait_for("flagged", 5, || dropped_state(&h) == vec![LISTS.to_owned()]).await;
+    h.origin.tx(vec![upsert(4, json!({"name": "p4"}))]);
+    wait_synced(&h).await;
+    stop(cancel, handle).await;
+
+    let state = h.store.state(SYNC_ID).expect("state");
+    assert_eq!(state.phase, SyncPhase::Streaming);
+    assert_eq!(state.message, None);
+    assert!(!state.resyncing);
+    assert_eq!(h.origin.state().snapshots, 1, "no resync");
+    assert_eq!(h.sink.docs(LISTS_INDEX).len(), 2, "its index is kept");
+
+    // Back at the origin (or removed from the sync): the flag goes.
+    h.origin.state().dropped.clear();
+    let (cancel, handle) = spawn(&h, two_tables(), options());
+    wait_for("unflagged", 5, || dropped_state(&h).is_empty()).await;
+    stop(cancel, handle).await;
+    h.assert_acks_sound();
+}
+
+/// A resync while a table is dropped rebuilds the others and leaves the
+/// dropped table's index alone: no shadow is built for it, so nothing
+/// replaces its documents with an empty copy.
+#[tokio::test]
+async fn a_resync_leaves_the_index_of_a_dropped_table_alone() {
+    let h = Harness::new();
+    synced_two_tables(&h).await;
+
+    h.origin.state().dropped = vec![LISTS.into()];
+    h.origin.state().min_resume = 1_000;
+    let (cancel, handle) = spawn(&h, two_tables(), options());
+    wait_for("resynced", 5, || {
+        h.origin.state().snapshots == 2
+            && h.store.phase(SYNC_ID) == Some(SyncPhase::Streaming)
+            && h.store.state(SYNC_ID).is_some_and(|s| !s.resyncing)
+    })
+    .await;
+    stop(cancel, handle).await;
+
+    assert_eq!(dropped_state(&h), vec![LISTS.to_owned()]);
+    assert_eq!(h.sink.docs(LISTS_INDEX).len(), 2, "its index is kept");
+    let shadow = shadow_index_uid(LISTS_INDEX, SYNC_ID);
+    let calls = h.sink.calls();
+    assert!(
+        !calls.iter().any(|c| c.contains(&shadow)),
+        "no shadow for the dropped table: {calls:?}"
+    );
+    assert!(
+        calls.contains(&format!(
+            "swap {INDEX} {}",
+            shadow_index_uid(INDEX, SYNC_ID)
+        )),
+        "the other table is rebuilt: {calls:?}"
+    );
+}
+
+/// A first sync has nothing to keep: a mapped table that does not exist is
+/// a mistake in the spec, not a drop, and the sync stops on it.
+#[tokio::test]
+async fn a_first_sync_refuses_a_table_that_does_not_exist() {
+    let h = Harness::new();
+    seed_rows(&h, 1..=2);
+    h.origin.state().dropped = vec![LISTS.into()];
+    let (_cancel, handle) = spawn(&h, two_tables(), options());
+    let result = finish(handle).await;
+    match result {
+        Err(EngineError::Source(SourceError::Config(message))) => {
+            assert!(message.contains(LISTS), "{message}");
+        }
+        other => panic!("expected a source config error, got {other:?}"),
+    }
+    assert_eq!(h.origin.state().snapshots, 0);
+    assert!(h.sink.docs(INDEX).is_empty());
 }

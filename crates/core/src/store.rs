@@ -63,6 +63,14 @@ pub struct SyncState {
     /// completed, and for a state saved before this field existed.
     #[serde(default)]
     pub filling: Vec<String>,
+    /// The mapped collections the source last found gone from the origin
+    /// (a table dropped since the sync started; [`crate::Source::dropped`]).
+    /// The sync streams the others; the indexes of these keep the documents
+    /// they had and are never rebuilt. Set on each open, so it empties once
+    /// the collection is back or no longer mapped. Empty for a state saved
+    /// before this field existed.
+    #[serde(default)]
+    pub dropped: Vec<String>,
     pub updated_at: DateTime<Utc>,
 }
 

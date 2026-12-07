@@ -196,6 +196,18 @@ pub async fn run(src: &mut PostgresSource) -> Result<CheckReport, SourceError> {
     }
 
     let existing = catalog::publication_tables(sql, &publication).await?;
+    // The mapped tables the catalog has: one it lacks is reported once, on
+    // its own line, not again as missing from the publication.
+    let found = if targets.is_empty() {
+        Vec::new()
+    } else {
+        catalog::tables(sql, version, Some(&list)).await?
+    };
+    let exists = |t: &crate::source::Target| {
+        found
+            .iter()
+            .any(|f| f.schema == t.schema && f.table == t.table)
+    };
     if !manage_publication {
         // Managed elsewhere: it must exist and cover every mapped table.
         match &existing {
@@ -210,6 +222,7 @@ pub async fn run(src: &mut PostgresSource) -> Result<CheckReport, SourceError> {
             Some(have) => {
                 let missing: Vec<String> = targets
                     .iter()
+                    .filter(|t| exists(t))
                     .map(|t| t.canonical())
                     .filter(|t| !have.contains(t))
                     .collect();
@@ -269,18 +282,13 @@ pub async fn run(src: &mut PostgresSource) -> Result<CheckReport, SourceError> {
         report.push_none_selected("tables", "table");
         return Ok(report);
     }
-    let found = catalog::tables(sql, version, Some(&list)).await?;
     for t in &targets {
         let name = format!("table {}", t.canonical());
         let Some(info) = found
             .iter()
             .find(|f| f.schema == t.schema && f.table == t.table)
         else {
-            report.push(
-                &name,
-                CheckStatus::Failed,
-                "does not exist (or is not visible)",
-            );
+            report.push(&name, CheckStatus::Failed, MISSING_TABLE);
             continue;
         };
         let mut problems = Vec::new();
@@ -412,6 +420,12 @@ fn senders_full_message(max_senders: i64, provider: Option<Provider>) -> String 
         None => format!("all {max_senders} WAL senders are busy: raise max_wal_senders"),
     }
 }
+
+/// A mapped table the catalog does not have. A running sync streams the
+/// others and flags it (`dropped` on its status); the check cannot tell a
+/// dropped table from a misspelt one, so it fails it either way.
+pub(crate) const MISSING_TABLE: &str = "does not exist: if it was dropped, remove it from the sync \
+     (a running sync streams the other tables and keeps this one's index as it is)";
 
 /// A mapped table whose row-level security policies apply to the role.
 const RLS: &str = "row-level security is on and the role does not bypass it: the snapshot would \

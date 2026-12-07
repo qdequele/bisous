@@ -571,6 +571,8 @@ impl SyncManager {
                     resyncing: false,
                     resync_reason: None,
                     filling,
+                    // The next open says again what is gone.
+                    dropped: Vec::new(),
                     updated_at: Utc::now(),
                 })
                 .await?;
@@ -937,6 +939,7 @@ async fn persist_phase(
         resyncing: false,
         resync_reason: None,
         filling: Vec::new(),
+        dropped: Vec::new(),
         updated_at: Utc::now(),
     });
     state.phase = phase;

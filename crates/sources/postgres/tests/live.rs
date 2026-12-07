@@ -1867,3 +1867,119 @@ async fn planetscale_slots_are_failover_enabled() {
         .await
         .unwrap();
 }
+
+/// A mapped table dropped since the sync started (the Lab's publication
+/// loses it with the table): the sync resumes without it instead of losing
+/// its position, reports it (`Source::dropped`) and streams the other
+/// table; the check names it on its own line, not as missing from the
+/// publication. A fresh open (a resync) goes on without it too, and only
+/// when no mapped table is left is the open refused.
+#[tokio::test]
+async fn a_dropped_table_is_reported_and_the_others_keep_streaming() {
+    let Some(url) = url() else { return };
+    let db = admin(&url).await;
+    let kept = unique("kept");
+    let gone = unique("gone");
+    create_items(&db, &kept).await;
+    create_items(&db, &gone).await;
+    db.batch_execute(&format!(
+        "INSERT INTO {kept} VALUES (1, 1, 'a'); INSERT INTO {gone} VALUES (1, 1, 'a')"
+    ))
+    .await
+    .unwrap();
+    let publication = unique("drop_pub");
+    db.batch_execute(&format!(
+        "CREATE PUBLICATION {publication} FOR TABLE {kept}, {gone}"
+    ))
+    .await
+    .unwrap();
+    let external = json!({ "publication_name": publication, "manage_publication": false });
+    let c_kept = format!("public.{kept}");
+    let c_gone = format!("public.{gone}");
+    let tables = [c_kept.as_str(), c_gone.as_str()];
+    let sync_id = unique("drop");
+
+    // First sync of both tables.
+    let mut src = source_with(&url, &sync_id, &tables, external.clone());
+    let Opened::Fresh { start } = src.open(None).await.unwrap() else {
+        panic!("fresh")
+    };
+    assert!(src.dropped().is_empty());
+    let (tx, mut rx) = mpsc::channel(64);
+    src.snapshot(tx, CancellationToken::new()).await.unwrap();
+    let mut model = Model::default();
+    while let Ok(ev) = rx.try_recv() {
+        model.apply(ev);
+    }
+    assert_eq!(model.table(&c_gone).len(), 1);
+    let s = start_stream(src);
+    s.ack.send(Some(start.clone())).unwrap();
+    let src = s.stop().await;
+    drop(src);
+
+    db.batch_execute(&format!("DROP TABLE {gone}"))
+        .await
+        .unwrap();
+
+    // Resume: not a lost position. The table is reported, the other streams.
+    let mut src = source_with(&url, &sync_id, &tables, external.clone());
+    let opened = src.open(Some(start)).await.unwrap();
+    assert_eq!(opened, Opened::Resumed);
+    assert_eq!(src.dropped(), vec![c_gone.clone()]);
+    let mut s = start_stream(src);
+    db.batch_execute(&format!("INSERT INTO {kept} VALUES (2, 2, 'b')"))
+        .await
+        .unwrap();
+    let mut model = Model::default();
+    assert!(
+        pump_until(&mut s.rx, &mut model, Duration::from_secs(10), |m| {
+            m.table(&c_kept).contains_key("2")
+        })
+        .await,
+        "{model:?}"
+    );
+    let src = s.stop().await;
+    drop(src);
+
+    // The check: the table on its own line, the publication covers the rest.
+    let mut checker = source_with(&url, &sync_id, &tables, external.clone());
+    let report = checker.check().await.unwrap();
+    let line = item(&report, &format!("table {c_gone}"));
+    assert_eq!(line.status, CheckStatus::Failed, "{report:#?}");
+    assert!(line.message.contains("remove it from the sync"), "{line:?}");
+    assert_eq!(
+        item(&report, "publication").status,
+        CheckStatus::Ok,
+        "{report:#?}"
+    );
+
+    // A resync goes on without it.
+    let mut src = source_with(&url, &sync_id, &tables, external.clone());
+    assert!(matches!(
+        src.open(None).await.unwrap(),
+        Opened::Fresh { .. }
+    ));
+    assert_eq!(src.dropped(), vec![c_gone.clone()]);
+    let (tx, mut rx) = mpsc::channel(64);
+    src.snapshot(tx, CancellationToken::new()).await.unwrap();
+    let mut model = Model::default();
+    while let Ok(ev) = rx.try_recv() {
+        model.apply(ev);
+    }
+    assert_eq!(model.table(&c_kept).len(), 2);
+    assert!(model.table(&c_gone).is_empty());
+    src.teardown().await.unwrap();
+
+    // Nothing left to sync: refused.
+    let mut none = source_with(&url, &unique("drop"), &[c_gone.as_str()], external);
+    let err = none.open(None).await.unwrap_err();
+    assert!(
+        matches!(&err, SourceError::Config(m) if m.contains("none of the mapped tables") && m.contains(&c_gone)),
+        "{err:?}"
+    );
+    db.batch_execute(&format!(
+        "DROP PUBLICATION {publication}; DROP TABLE {kept}"
+    ))
+    .await
+    .unwrap();
+}

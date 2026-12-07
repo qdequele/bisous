@@ -231,6 +231,19 @@ pub trait Source: Send {
     /// List what can be synced. Must not create or change anything.
     async fn discover(&mut self) -> Result<Vec<CollectionInfo>, SourceError>;
 
+    /// The mapped collections the last `open` found gone from the origin
+    /// (a table dropped since the sync started), by
+    /// [`crate::StreamMapping::collection`]. The source carries on without
+    /// them: `snapshot` and `stream` emit nothing for them, and a resume is
+    /// not refused because of them. `open` still fails (`Config`) when none
+    /// of the mapped collections is left. The engine refuses them on a
+    /// first sync, where a missing collection is a mistake in the spec. The
+    /// default reports none: a source that cannot tell fails on them in
+    /// `open`, as before.
+    fn dropped(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// See the lifecycle above. Returns `SourceError::PositionLost` when
     /// `resume` is given but can no longer be honoured.
     async fn open(&mut self, resume: Option<Checkpoint>) -> Result<Opened, SourceError>;

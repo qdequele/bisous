@@ -903,6 +903,7 @@ pub(crate) mod test_support {
             resyncing: false,
             resync_reason: None,
             filling: Vec::new(),
+            dropped: Vec::new(),
             updated_at: now(),
         }
     }

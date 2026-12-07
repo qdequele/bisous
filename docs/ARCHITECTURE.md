@@ -62,6 +62,13 @@ Rules the engine enforces:
 - `Truncate`, or a batch whose deletes exceed `mass_delete_guard` of the
   index's document count, sets the sync to `Held` with a message instead of
   applying. A user action releases it.
+- A collection the source reports gone after `open` (`Source::dropped`: a
+  table dropped since the sync started) is saved in `SyncState::dropped`,
+  set again on every open. The sync streams the others; the index of a
+  dropped collection keeps the documents it had and is never rebuilt (a
+  resync builds no shadow for it and never empties it). A sync that never
+  completed a first copy (no checkpoint) has nothing to keep: a missing
+  collection there is a mistake in the spec, a `Config` error.
 - Errors map to phases by variant only: `Transient` → retry with jittered
   exponential backoff (cap 60 s); `Paused` → `SourcePaused`, retry every
   60 s; `Config` → `Held`; `Fatal` → `Failed`; `PositionLost` → resync.
@@ -167,6 +174,17 @@ an invalidated slot maps to `PositionLost`, and the `supabase_realtime`
 publication is never reused. With `manage_publication: false` the publication
 belongs to someone else (the Lab, for Supabase OAuth): the connector only
 verifies it covers the mapped tables and never changes or drops it.
+
+A mapped table that no longer exists when the Postgres source opens
+(dropped since the sync started: Postgres takes it out of every publication
+with it) is reported by `Source::dropped` and left out of everything else:
+the resume check of the publication, the publication a managed sync sets,
+the snapshot. The open fails (`Config`) only when none of the mapped tables
+is left. A drop while the stream runs sends nothing on the wire, so it shows
+at the next open. The check still fails a missing table (it cannot tell a
+drop from a typo); `POST /syncs/{id}/check` turns the line into a warning
+for a table in the sync's `dropped`. The other connectors keep the default
+(no `dropped`): a missing collection still stops their sync.
 
 `Source::check` built without mappings is a connection-level pre-flight:
 the setup UI tests the connection before the user picks anything. It checks

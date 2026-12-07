@@ -74,6 +74,9 @@ pub struct OriginState {
     /// `stream` drops its `AckReceiver` right away.
     pub drop_acks: bool,
     pub teardowns: usize,
+    /// Mapped collections the origin no longer has: `open` reports them
+    /// (`Source::dropped`) and the snapshot skips them.
+    pub dropped: Vec<String>,
 }
 
 impl Default for OriginState {
@@ -99,6 +102,7 @@ impl Default for OriginState {
             store: None,
             drop_acks: false,
             teardowns: 0,
+            dropped: Vec::new(),
         }
     }
 }
@@ -306,6 +310,10 @@ impl Source for FakeSource {
         Ok(Vec::new())
     }
 
+    fn dropped(&self) -> Vec<String> {
+        self.origin.state().dropped.clone()
+    }
+
     async fn open(&mut self, resume: Option<Checkpoint>) -> Result<Opened, SourceError> {
         let mut st = self.origin.state();
         st.opens.push(resume.clone());
@@ -341,6 +349,7 @@ impl Source for FakeSource {
             let rows: Vec<Change> = st
                 .rows
                 .iter()
+                .filter(|((c, _), _)| !st.dropped.contains(c))
                 .map(|((c, _), (key, d))| Change {
                     collection: c.clone(),
                     key: key.clone(),

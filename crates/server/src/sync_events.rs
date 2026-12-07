@@ -527,6 +527,7 @@ pub(crate) mod tests {
             resyncing,
             resync_reason: None,
             filling: Vec::new(),
+            dropped: Vec::new(),
             updated_at: Utc::now(),
         }
     }

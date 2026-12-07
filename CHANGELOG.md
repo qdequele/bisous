@@ -215,6 +215,17 @@ All notable changes to meili-connect are listed here. The format follows
 
 ### Changed
 
+- A Postgres or Supabase table dropped after its sync started no longer
+  stops the sync. It used to: at the next reconnect the publication no longer
+  covered it, so the sync started a full resync of every table, then held
+  with `source_config`. Now the sync keeps streaming the other tables, lists
+  the dropped one in `dropped_collections` on `GET /syncs/{id}/status`, and
+  keeps its index as it is (a resync never rebuilds it).
+  `POST /syncs/{id}/check` shows it as a `warning` that says to remove it
+  from the sync. A first sync still refuses a mapped table that does not
+  exist, and a sync with none of its tables left is still held. Upgrade
+  note: the state store gets a `dropped` column (additive migration, applied
+  at startup).
 - An index the engine creates when a sync starts gets
   `proximityPrecision: byAttribute` and `wordPosition.enabled: false`
   instead of Meilisearch's defaults: a lighter index for tables that can be
