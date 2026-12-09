@@ -20,10 +20,11 @@ use uuid::Uuid;
 
 use crate::error::from_sqlx;
 use crate::{
-    BootSync, DailyProgress, DeadLetterLimits, DeadLetterPage, DrainOutcome, EventBuilder,
-    LabOutbox, Lane, OutboxEvent, OutboxLease, PendingUsage, RepoError, RetryBackoff, SecretKey,
-    StoredDeadLetter, StoredSync, SyncRepository, SyncRow, UnreadableSync, UsageDrain, UsageLedger,
-    UsageRow, bound_letter, lane_mask, lanes_of, to_i64, to_u64, validate_spec,
+    BootSync, DailyProgress, DeadLetterLimits, DeadLetterPage, DiscoveredCollection, DrainOutcome,
+    EventBuilder, LabOutbox, Lane, OutboxEvent, OutboxLease, PendingUsage, RepoError, RetryBackoff,
+    SecretKey, StoredDeadLetter, StoredSync, SyncDiscovery, SyncRepository, SyncRow,
+    UnreadableSync, UsageDrain, UsageLedger, UsageRow, bound_letter, lane_mask, lanes_of, to_i64,
+    to_u64, validate_spec,
 };
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -630,6 +631,57 @@ impl SyncRepository for PgStore {
             out.push((parse_phase(&phase).map_err(RepoError::from)?, to_u64(n)));
         }
         Ok(out)
+    }
+
+    async fn discovery(&self, sync_id: &str) -> Result<Option<SyncDiscovery>, RepoError> {
+        let row = sqlx::query(
+            "SELECT seen, discovered, probed_at FROM sync_discovery WHERE sync_id = $1",
+        )
+        .bind(sync_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(from_sqlx)?;
+        let Some(row) = row else { return Ok(None) };
+        let Json(discovered): Json<Vec<DiscoveredCollection>> =
+            row.try_get("discovered").map_err(from_sqlx)?;
+        Ok(Some(SyncDiscovery {
+            seen: row.try_get("seen").map_err(from_sqlx)?,
+            discovered,
+            probed_at: row.try_get("probed_at").map_err(from_sqlx)?,
+        }))
+    }
+
+    async fn save_discovery(
+        &self,
+        sync_id: &str,
+        discovery: &SyncDiscovery,
+    ) -> Result<(), RepoError> {
+        // The foreign key refuses a sync deleted meanwhile (`NotFound`).
+        sqlx::query(
+            "INSERT INTO sync_discovery (sync_id, seen, discovered, probed_at)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (sync_id) DO UPDATE SET
+                seen = EXCLUDED.seen,
+                discovered = EXCLUDED.discovered,
+                probed_at = EXCLUDED.probed_at",
+        )
+        .bind(sync_id)
+        .bind(&discovery.seen)
+        .bind(Json(&discovery.discovered))
+        .bind(discovery.probed_at)
+        .execute(&self.pool)
+        .await
+        .map_err(from_sqlx)?;
+        Ok(())
+    }
+
+    async fn clear_discovery(&self, sync_id: &str) -> Result<(), RepoError> {
+        sqlx::query("DELETE FROM sync_discovery WHERE sync_id = $1")
+            .bind(sync_id)
+            .execute(&self.pool)
+            .await
+            .map_err(from_sqlx)?;
+        Ok(())
     }
 
     async fn progress(

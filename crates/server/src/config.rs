@@ -81,6 +81,10 @@ pub struct Config {
     /// (`SYNC_HEALTH_INTERVAL_SECS`, `SYNC_LAG_WARN_SECS`,
     /// `SYNC_WAL_WARN_BYTES`; `crate::sync_health`).
     pub sync_health: HealthConfig,
+    /// How often the origins of running Postgres and Supabase syncs are
+    /// listed for new tables (`SYNC_DISCOVERY_INTERVAL_SECS`; zero turns it
+    /// off; `crate::sync_discovery`).
+    pub sync_discovery_interval: Duration,
     /// How often the Lab sender looks for due events.
     pub lab_send_interval: Duration,
     /// Time limit of `/sources/check` and `/sources/discover`.
@@ -357,6 +361,13 @@ impl Config {
                 lag_warn_secs: num(&get, "SYNC_LAG_WARN_SECS", 900, 1, 365 * 86_400)?,
                 wal_warn_bytes: num(&get, "SYNC_WAL_WARN_BYTES", 1 << 30, 1, u64::MAX)?,
             },
+            sync_discovery_interval: secs(
+                &get,
+                "SYNC_DISCOVERY_INTERVAL_SECS",
+                crate::sync_discovery::DEFAULT_INTERVAL.as_secs(),
+                0,
+                86_400,
+            )?,
             lab_send_interval: secs(&get, "LAB_SEND_INTERVAL_SECS", 2, 1, 300)?,
             source_probe_timeout: secs(&get, "SOURCE_PROBE_TIMEOUT_SECS", 30, 1, 600)?,
             shutdown_grace,
@@ -533,6 +544,31 @@ mod tests {
         let c = cfg(&[("ADMIN_API_KEY", "k"), ("SYNC_EVENTS_SETTLE_SECS", "0")]).unwrap();
         assert_eq!(c.sync_events_settle, Duration::ZERO);
         assert!(cfg(&[("ADMIN_API_KEY", "k"), ("SYNC_EVENTS_SETTLE_SECS", "3601")]).is_err());
+    }
+
+    #[test]
+    fn discovery_probe_default_off_and_bounds() {
+        let c = cfg(&[("ADMIN_API_KEY", "k")]).unwrap();
+        assert_eq!(c.sync_discovery_interval, Duration::from_secs(600));
+        let c = cfg(&[
+            ("ADMIN_API_KEY", "k"),
+            ("SYNC_DISCOVERY_INTERVAL_SECS", "0"),
+        ])
+        .unwrap();
+        assert_eq!(c.sync_discovery_interval, Duration::ZERO, "0 turns it off");
+        let c = cfg(&[
+            ("ADMIN_API_KEY", "k"),
+            ("SYNC_DISCOVERY_INTERVAL_SECS", "60"),
+        ])
+        .unwrap();
+        assert_eq!(c.sync_discovery_interval, Duration::from_secs(60));
+        assert!(
+            cfg(&[
+                ("ADMIN_API_KEY", "k"),
+                ("SYNC_DISCOVERY_INTERVAL_SECS", "86401")
+            ])
+            .is_err()
+        );
     }
 
     #[test]

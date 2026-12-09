@@ -303,6 +303,57 @@ ids, Lab-tenants-only rule and settle window as the state event.
 }
 ```
 
+## New collections event
+
+One `sync.collections_discovered` event when tables appear at the origin of
+a tenant's running sync that it could sync and does not. Same outbox,
+signing, ids and Lab-tenants-only rule as the state event; no settle
+window (a table does not flap).
+
+- **How**: logical replication carries no DDL, so the origin is asked.
+  Every `SYNC_DISCOVERY_INTERVAL_SECS` (default 600 s; `0` turns it off)
+  the origin of each Postgres or Supabase sync that is `streaming` or
+  `snapshotting` is listed (the query behind `POST /sources/discover`) on
+  its own short-lived connection with the sync's credentials, behind the
+  host policy, at most 4 at a time and 20 s each. A listing that fails is
+  logged and skipped.
+- **What is new**: the first listing of a sync records what exists and
+  reports nothing. After that a collection is reported when it can be
+  synced (a non-empty key), was never listed before, is not mapped by the
+  sync, and is in a schema one of the sync's mapped tables is in (a
+  provider's own schemas, `auth` or `storage` on Supabase, never show up).
+  A table created without a key is reported the day it gets one.
+- **Once**: what a sync has seen is stored (`sync_discovery`), so a restart
+  reports nothing twice. A collection counts as reported once its event is
+  in the outbox; a crash right after may send it a second time, in a later
+  event with another id. Pointing the sync at another origin forgets what
+  it saw: the new origin's tables all exist already.
+- **Bounds**: at most 50 names per event (`total` says how many were
+  found), names up to 512 bytes, the 100 newest proposals kept per sync,
+  and an origin listing more than 10 000 tables is not tracked.
+- **Status**: the proposals still open (not mapped, not dropped) are in
+  `discovered_collections` of `GET /syncs/{id}/status`, standalone too.
+  Accepting one is a `PUT /syncs/{id}` with one more stream.
+- **Privacy**: table names only. No host, column, row count or credential.
+
+```json
+{
+  "id": "<UUIDv7>",
+  "type": "sync.collections_discovered",
+  "occurred_at": "2026-12-09T10:00:00.000Z",
+  "account_id": "<tenant>",
+  "api_key_id": null,
+  "product": "connect",
+  "data": {
+    "sync_id": "<sync id>",
+    "sync_name": "postgres → products",
+    "source_kind": "postgres",
+    "collections": ["public.invoices"],
+    "total": 1
+  }
+}
+```
+
 ## Engine API the Lab relies on
 
 Everything in `docs/openapi.yaml`, plus:

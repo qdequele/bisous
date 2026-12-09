@@ -28,7 +28,7 @@ use meili_connect_engine::{
     EngineError, Supervisor, SupervisorConfig, SupervisorError, SyncDeps, SyncStatus,
     shadow_index_uid,
 };
-use meili_connect_store::{StoredSync, SyncRow};
+use meili_connect_store::{RepoError, StoredSync, SyncRow};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -186,6 +186,22 @@ impl SyncManager {
     async fn serialize(&self, sync_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let op = Arc::clone(lock(&self.ops).entry(sync_id.to_owned()).or_default());
         op.lock_owned().await
+    }
+
+    /// The sync's lock and its stored row read inside it (`None`: gone, or
+    /// unreadable), for a background task that writes per-sync data no
+    /// `PUT` or `DELETE` may run across (`crate::sync_discovery`).
+    pub(crate) async fn locked_row(
+        &self,
+        tenant: Option<&str>,
+        id: &str,
+    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, Option<StoredSync>), RepoError> {
+        let op = self.serialize(id).await;
+        let row = match self.backend.get_sync(tenant, id).await? {
+            Some(SyncRow::Readable(stored)) => Some(stored),
+            _ => None,
+        };
+        Ok((op, row))
     }
 
     /// Drop the lock of a deleted sync, unless someone waits on it (they
@@ -555,6 +571,25 @@ impl SyncManager {
                 None => Vec::new(),
             },
         };
+        // What the sync saw at its origin (`crate::sync_discovery`): none
+        // of it holds for another origin, and a collection mapped now is no
+        // longer a proposal. Before the spec is written: failing here
+        // changes nothing, and forgetting too early only starts the
+        // discovery over.
+        match change {
+            SpecChange::Origin => self.backend.clear_discovery(id).await?,
+            SpecChange::Streams => {
+                if let Some(mut seen) = self.backend.discovery(id).await? {
+                    let before = seen.discovered.len();
+                    seen.discovered
+                        .retain(|d| !spec.streams.iter().any(|s| s.collection == d.name));
+                    if seen.discovered.len() != before {
+                        self.backend.save_discovery(id, &seen).await?;
+                    }
+                }
+            }
+            SpecChange::Other => {}
+        }
         let stored = self.backend.update_sync(tenant, &spec).await?;
         if change != SpecChange::Other {
             let phase = if paused {
