@@ -527,7 +527,9 @@ impl Runner<'_> {
         } else {
             self.pending_backfill()
         };
-        if !backfill.is_empty() && !(source.capabilities().snapshot && source.backfill(&backfill)) {
+        let copied_alone =
+            backfill.is_empty() || (source.capabilities().snapshot && source.backfill(&backfill));
+        if !copied_alone {
             info!(
                 sync_id = %self.spec.id,
                 collections = ?backfill,
