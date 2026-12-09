@@ -53,6 +53,9 @@ pub struct MongoSource {
     stream: std::sync::Mutex<Option<Held>>,
     idle_checkpoint: Duration,
     lag: Option<LagReporter>,
+    /// The mapped collections `snapshot` reads after a resume
+    /// (`Source::backfill`), by mapping name; every one otherwise.
+    backfill: Option<Vec<String>>,
 }
 
 impl std::fmt::Debug for MongoSource {
@@ -106,6 +109,7 @@ impl MongoSource {
             stream: std::sync::Mutex::new(None),
             idle_checkpoint: IDLE_CHECKPOINT,
             lag: None,
+            backfill: None,
         })
     }
 
@@ -560,6 +564,19 @@ impl Source for MongoSource {
         Ok(out)
     }
 
+    fn backfill(&mut self, collections: &[String]) -> bool {
+        // One resume token for the whole change stream: the collections are
+        // read again while the stream resumes where it was.
+        if !collections
+            .iter()
+            .all(|c| self.targets.iter().any(|t| &t.name == c))
+        {
+            return false;
+        }
+        self.backfill = Some(collections.to_vec());
+        true
+    }
+
     async fn open(
         &mut self,
         resume: Option<meili_connect_core::Checkpoint>,
@@ -617,6 +634,13 @@ impl Source for MongoSource {
         };
         let batch = self.config.snapshot_batch_size;
         for t in self.targets.clone() {
+            if self
+                .backfill
+                .as_ref()
+                .is_some_and(|only| !only.contains(&t.name))
+            {
+                continue;
+            }
             let coll = client.database(&t.db).collection::<Document>(&t.coll);
             let mut cursor = tokio::select! {
                 biased;
@@ -901,6 +925,15 @@ mod tests {
             serde_json::from_value(serde_json::json!([{"collection": "a.x", "index": "x"}]))
                 .unwrap();
         MongoSource::new("s", config, &streams).unwrap()
+    }
+
+    #[test]
+    fn only_mapped_collections_can_be_copied_again() {
+        let mut s = unreachable();
+        assert!(s.backfill(&["a.x".to_owned()]));
+        assert_eq!(s.backfill, Some(vec!["a.x".to_owned()]));
+        // Not a collection of this sync: the engine copies everything.
+        assert!(!s.backfill(&["a.other".to_owned()]));
     }
 
     #[tokio::test]

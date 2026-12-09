@@ -56,6 +56,8 @@ struct Probe {
     retention: std::sync::Mutex<Option<meili_connect_core::Retention>>,
     retention_fails: AtomicBool,
     retention_calls: AtomicUsize,
+    /// The collections each snapshot copied, in order.
+    snapshots: std::sync::Mutex<Vec<Vec<String>>>,
     /// What `discover` lists (`None`: `public.items` alone), whether it
     /// fails, and the sync ids it was called for.
     collections: std::sync::Mutex<Option<Vec<CollectionInfo>>>,
@@ -68,13 +70,17 @@ struct FakeSources(Arc<Probe>);
 /// Config knobs: `invalid` (build fails), `slow` (check/discover hang),
 /// `rows` (snapshot emits that many upserts), `host`/`port` (its endpoint),
 /// `check_error` (check fails with that transient text), `open_error`
-/// (open fails with that configuration text).
+/// (open fails with that configuration text), `backfill` (it can copy a
+/// part of the sync again: `rows` upserts per collection asked for),
+/// `dropped` (the collections `open` finds gone from the origin).
 struct FakeSource {
     probe: Arc<Probe>,
     sync_id: String,
     config: Value,
     collection: String,
     lag: Option<meili_connect_core::LagReporter>,
+    /// What `snapshot` copies after a resume (`Source::backfill`).
+    backfill: Option<Vec<String>>,
 }
 
 #[async_trait]
@@ -111,6 +117,7 @@ impl SourceFactory for FakeSources {
                 .map(|s| s.collection.clone())
                 .unwrap_or_default(),
             lag: None,
+            backfill: None,
         }))
     }
 }
@@ -180,6 +187,21 @@ impl Source for FakeSource {
         }])
     }
 
+    fn dropped(&self) -> Vec<String> {
+        self.config
+            .get("dropped")
+            .and_then(|d| serde_json::from_value(d.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    fn backfill(&mut self, collections: &[String]) -> bool {
+        if self.config.get("backfill").is_none() {
+            return false;
+        }
+        self.backfill = Some(collections.to_vec());
+        true
+    }
+
     async fn open(&mut self, resume: Option<Checkpoint>) -> Result<Opened, SourceError> {
         if let Some(e) = self.config.get("open_error").and_then(Value::as_str) {
             return Err(SourceError::Config(e.to_owned()));
@@ -199,16 +221,27 @@ impl Source for FakeSource {
         _cancel: CancellationToken,
     ) -> Result<(), SourceError> {
         let rows = self.config.get("rows").and_then(Value::as_u64).unwrap_or(0);
-        for i in 0..rows {
-            let mut doc = serde_json::Map::new();
-            doc.insert("n".into(), json!(i));
-            let change = Change {
-                collection: self.collection.clone(),
-                key: vec![json!(i)],
-                op: Op::Upsert { doc },
-            };
-            if events.send(SourceEvent::Change(change)).await.is_err() {
-                return Ok(());
+        let collections = self
+            .backfill
+            .clone()
+            .unwrap_or_else(|| vec![self.collection.clone()]);
+        self.probe
+            .snapshots
+            .lock()
+            .unwrap()
+            .push(collections.clone());
+        for collection in collections {
+            for i in 0..rows {
+                let mut doc = serde_json::Map::new();
+                doc.insert("n".into(), json!(i));
+                let change = Change {
+                    collection: collection.clone(),
+                    key: vec![json!(i)],
+                    op: Op::Upsert { doc },
+                };
+                if events.send(SourceEvent::Change(change)).await.is_err() {
+                    return Ok(());
+                }
             }
         }
         Ok(())
@@ -2240,6 +2273,103 @@ async fn changed_streams_are_backfilled_and_a_rename_only_restarts() {
     let (status, _) = put(&a, &id, "", current).await;
     assert_eq!(status, StatusCode::OK);
     wait_for(async || written(&a, &id).await == 9).await;
+    assert_eq!(a.probe.teardowns.load(Ordering::SeqCst), 0);
+}
+
+/// What a running source says is gone reaches the status: the wrapper every
+/// source runs behind passes `Source::dropped` on.
+#[tokio::test]
+async fn a_table_the_running_source_finds_dropped_is_listed() {
+    let a = app(AuthConfig::open());
+    let id = create(&a, &[], "s").await;
+    streaming(&a, &id).await;
+    let (_, mut current) = call(&a.router, "GET", &format!("/syncs/{id}"), &[], None).await;
+    current["source"]["config"]["dropped"] = json!(["public.gone"]);
+    let (status, resp) = put(&a, &id, "", current).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let uri = format!("/syncs/{id}/status");
+    wait_for(async || {
+        call(&a.router, "GET", &uri, &[], None).await.1["dropped_collections"]
+            == json!(["public.gone"])
+    })
+    .await;
+    streaming(&a, &id).await;
+}
+
+#[tokio::test]
+async fn a_put_copies_only_the_new_and_changed_streams() {
+    let a = app(AuthConfig::open());
+    let mut body = sync_body("s");
+    body["source"]["config"]["backfill"] = json!(true);
+    let (status, created) = call(&a.router, "POST", "/syncs", &[], Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    streaming(&a, &id).await;
+    assert_eq!(written(&a, &id).await, 3);
+    let status_uri = format!("/syncs/{id}/status");
+    let copied = |a: &App| a.probe.snapshots.lock().unwrap().clone();
+    let first = sync_body("s")["streams"][0]["collection"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(copied(&a), vec![vec![first.clone()]]);
+    let (_, mut current) = call(&a.router, "GET", &format!("/syncs/{id}"), &[], None).await;
+
+    // A new table: it alone is copied, the sync keeps its checkpoint.
+    current["streams"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"collection": "public.other", "index": "other"}));
+    let (status, resp) = put(&a, &id, "", current.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    wait_for(async || written(&a, &id).await == 6).await;
+    streaming(&a, &id).await;
+    wait_for(async || {
+        call(&a.router, "GET", &status_uri, &[], None).await.1["backfilling_collections"]
+            == json!([])
+    })
+    .await;
+    assert_eq!(
+        copied(&a),
+        vec![vec![first.clone()], vec!["public.other".to_owned()]]
+    );
+
+    // Another mapping for one table: that table alone again.
+    current["streams"][0]["fields"] = json!({"include": ["n"]});
+    let (status, resp) = put(&a, &id, "", current.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    wait_for(async || written(&a, &id).await == 9).await;
+    assert_eq!(copied(&a).last(), Some(&vec![first.clone()]));
+
+    // A table taken out: nothing is copied, the sync resumes.
+    current["streams"].as_array_mut().unwrap().pop();
+    let (status, resp) = put(&a, &id, "", current.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    streaming(&a, &id).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(copied(&a).len(), 3);
+    assert_eq!(written(&a, &id).await, 9);
+
+    // On a paused sync the copy waits for the resume, and the status says
+    // which tables it will read.
+    call(&a.router, "POST", &format!("/syncs/{id}/pause"), &[], None).await;
+    current["streams"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"collection": "public.late", "index": "late"}));
+    let (status, resp) = put(&a, &id, "", current).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (_, st) = call(&a.router, "GET", &status_uri, &[], None).await;
+    assert_eq!(st["phase"], "paused", "{st}");
+    assert_eq!(st["has_checkpoint"], true, "{st}");
+    assert_eq!(
+        st["backfilling_collections"],
+        json!(["public.late"]),
+        "{st}"
+    );
+    call(&a.router, "POST", &format!("/syncs/{id}/resume"), &[], None).await;
+    wait_for(async || written(&a, &id).await == 12).await;
+    assert_eq!(copied(&a).last(), Some(&vec!["public.late".to_owned()]));
     assert_eq!(a.probe.teardowns.load(Ordering::SeqCst), 0);
 }
 

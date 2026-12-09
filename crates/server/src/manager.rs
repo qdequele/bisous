@@ -229,6 +229,20 @@ impl SyncManager {
 
     /// The connectors of one sync, behind the host policy; coarse errors
     /// for a tenant's sync.
+    /// Whether the source of `spec` resumes from its checkpoint once its
+    /// streams changed, copying `changed` alone (`Source::backfill`; no
+    /// connection is made). Asked with nothing to copy too: a source may
+    /// tie its checkpoint to the list of collections (Firestore).
+    fn keeps_position(&self, spec: &SyncSpec, changed: &[String]) -> bool {
+        match self
+            .guarded_sources(spec)
+            .build(&spec.id, &spec.source, &spec.streams)
+        {
+            Ok(mut source) => source.capabilities().snapshot && source.backfill(changed),
+            Err(_) => false,
+        }
+    }
+
     pub(crate) fn guarded_sources(&self, spec: &SyncSpec) -> GuardedSources {
         GuardedSources::new(
             Arc::clone(&self.sources),
@@ -509,10 +523,16 @@ impl SyncManager {
     /// - the origin: the old origin is torn down first (slot, publication…)
     ///   with the **old** spec; when that fails nothing changes (`502`)
     ///   unless `force`. Then the checkpoint is cleared: a fresh sync.
-    /// - the streams or the Meilisearch URL: the checkpoint is cleared, so
-    ///   the next start snapshots everything again (into shadow indexes
-    ///   where the live ones hold data; in place for the indexes an
-    ///   interrupted first copy was filling, see `still_filling`).
+    /// - the Meilisearch URL: the checkpoint is cleared, so the next start
+    ///   snapshots everything again (into shadow indexes where the live
+    ///   ones hold data; in place for the indexes an interrupted first copy
+    ///   was filling, see `still_filling`).
+    /// - the streams: the new and the changed ones are copied again
+    ///   (`SyncState::backfill`) and the checkpoint is kept, so the others
+    ///   go on streaming from where they were. A stream taken out needs no
+    ///   copy. A sync that has no checkpoint yet, is in the middle of a
+    ///   resync, or whose source cannot keep its position
+    ///   (`keeps_position`) starts over like for another Meilisearch.
     /// - anything else (name, guard, secrets, tuning): a plain restart.
     ///
     /// A paused sync stays paused.
@@ -535,7 +555,7 @@ impl SyncManager {
         let paused = saved.as_ref().is_some_and(|s| s.phase == SyncPhase::Paused);
         let starved = !paused && !self.can_spend(tenant).await;
 
-        match change {
+        match &change {
             SpecChange::Origin => match self.remove_locked(old, force).await {
                 Ok(()) => {}
                 Err(RemoveError::Teardown(message)) => {
@@ -556,49 +576,29 @@ impl SyncManager {
                 Err(RemoveError::Supervisor(e)) => return Err(e.into()),
             },
             // Stop it before its state is reset under it.
-            SpecChange::Streams => self.retire(id).await,
+            SpecChange::Destination | SpecChange::Streams(_) => self.retire(id).await,
             SpecChange::Other => {}
         }
 
-        // What an interrupted first copy was filling, when the state is about
-        // to be reset. Read again now that the sync is stopped (its last run
-        // may have completed the snapshot since `saved` was read), and
-        // before the spec is written: a store error here changes nothing.
-        let filling = match change {
-            SpecChange::Other => Vec::new(),
-            SpecChange::Origin | SpecChange::Streams => match self.store.load(id).await? {
-                Some(state) => still_filling(&state.filling, old, &spec),
-                None => Vec::new(),
-            },
-        };
-        // What the sync saw at its origin (`crate::sync_discovery`): none
-        // of it holds for another origin, and a collection mapped now is no
-        // longer a proposal. Before the spec is written: failing here
-        // changes nothing, and forgetting too early only starts the
-        // discovery over.
-        match change {
-            SpecChange::Origin => self.backend.clear_discovery(id).await?,
-            SpecChange::Streams => {
-                if let Some(mut seen) = self.backend.discovery(id).await? {
-                    let before = seen.discovered.len();
-                    seen.discovered
-                        .retain(|d| !spec.streams.iter().any(|s| s.collection == d.name));
-                    if seen.discovered.len() != before {
-                        self.backend.save_discovery(id, &seen).await?;
-                    }
-                }
-            }
-            SpecChange::Other => {}
-        }
-        let stored = self.backend.update_sync(tenant, &spec).await?;
-        if change != SpecChange::Other {
-            let phase = if paused {
-                SyncPhase::Paused
-            } else {
-                SyncPhase::Pending
-            };
-            self.store
-                .save(&SyncState {
+        // The state the new spec starts from, when the change resets it.
+        // Read again now that the sync is stopped (its last run may have
+        // completed a snapshot since `saved` was read), and before the spec
+        // is written: a store error here changes nothing.
+        let reset = match &change {
+            SpecChange::Other => None,
+            SpecChange::Origin | SpecChange::Destination | SpecChange::Streams(_) => {
+                let state = self.store.load(id).await?;
+                let phase = if paused {
+                    SyncPhase::Paused
+                } else {
+                    SyncPhase::Pending
+                };
+                // What an interrupted copy was filling from empty.
+                let filling = match &state {
+                    Some(state) => still_filling(&state.filling, old, &spec),
+                    None => Vec::new(),
+                };
+                let mut next = SyncState {
                     sync_id: id.to_owned(),
                     phase,
                     checkpoint: None,
@@ -608,9 +608,48 @@ impl SyncManager {
                     filling,
                     // The next open says again what is gone.
                     dropped: Vec::new(),
+                    backfill: Vec::new(),
                     updated_at: Utc::now(),
-                })
-                .await?;
+                };
+                if let (SpecChange::Streams(changed), Some(state)) = (&change, state)
+                    && state.checkpoint.is_some()
+                    && !state.resyncing
+                    && self.keeps_position(&spec, changed)
+                {
+                    // Only the new and the changed streams are copied
+                    // again: the position is kept for the others. A sync
+                    // without a checkpoint, in the middle of a resync, or
+                    // whose source cannot keep its position when its
+                    // streams change, starts over: everything is copied,
+                    // as a snapshot.
+                    next.backfill = backfill_after(&state, changed, &spec);
+                    next.checkpoint = state.checkpoint;
+                }
+                Some(next)
+            }
+        };
+        // What the sync saw at its origin (`crate::sync_discovery`): none
+        // of it holds for another origin, and a collection mapped now is no
+        // longer a proposal. Before the spec is written: failing here
+        // changes nothing, and forgetting too early only starts the
+        // discovery over.
+        match &change {
+            SpecChange::Origin => self.backend.clear_discovery(id).await?,
+            SpecChange::Streams(_) => {
+                if let Some(mut seen) = self.backend.discovery(id).await? {
+                    let before = seen.discovered.len();
+                    seen.discovered
+                        .retain(|d| !spec.streams.iter().any(|s| s.collection == d.name));
+                    if seen.discovered.len() != before {
+                        self.backend.save_discovery(id, &seen).await?;
+                    }
+                }
+            }
+            SpecChange::Destination | SpecChange::Other => {}
+        }
+        let stored = self.backend.update_sync(tenant, &spec).await?;
+        if let Some(state) = &reset {
+            self.store.save(state).await?;
         }
         if paused {
             self.retire(id).await;
@@ -905,13 +944,18 @@ fn unreadable() -> ApiError {
 }
 
 /// What a `PUT` changed, by the reaction it needs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpecChange {
     /// Another origin (kind, host, port, URL, user, database, TLS, slot or
     /// publication name…): tear the old one down, start fresh.
     Origin,
-    /// Other streams, or another Meilisearch: start fresh (full snapshot).
-    Streams,
+    /// Another Meilisearch: start fresh (full snapshot).
+    Destination,
+    /// Other streams. The collections of the streams that are new or whose
+    /// mapping changed (index, primary key, fields, renames, vector) are
+    /// copied again; it is empty when streams were only taken out or
+    /// reordered.
+    Streams(Vec<String>),
     /// Name, guard, secrets, tuning: restart.
     Other,
 }
@@ -920,14 +964,32 @@ impl SpecChange {
     pub fn between(old: &SyncSpec, new: &SyncSpec) -> Self {
         if !same_origin(&old.source, &new.source) {
             SpecChange::Origin
-        } else if old.streams != new.streams
-            || !same_meilisearch(&old.destination.url, &new.destination.url)
-        {
-            SpecChange::Streams
+        } else if !same_meilisearch(&old.destination.url, &new.destination.url) {
+            SpecChange::Destination
+        } else if old.streams != new.streams {
+            SpecChange::Streams(
+                new.streams
+                    .iter()
+                    .filter(|stream| !old.streams.contains(stream))
+                    .map(|stream| stream.collection.clone())
+                    .collect(),
+            )
         } else {
             SpecChange::Other
         }
     }
+}
+
+/// `SyncState::backfill` after a `PUT` that changed the streams: what was
+/// still waiting for its copy plus the streams this `PUT` added or changed,
+/// for those the new spec maps.
+fn backfill_after(state: &SyncState, changed: &[String], new: &SyncSpec) -> Vec<String> {
+    new.streams
+        .iter()
+        .map(|stream| &stream.collection)
+        .filter(|c| changed.contains(c) || state.backfill.contains(c))
+        .cloned()
+        .collect()
 }
 
 /// What is left of `SyncState::filling` when a `PUT` starts the sync over:
@@ -975,6 +1037,7 @@ async fn persist_phase(
         resync_reason: None,
         filling: Vec::new(),
         dropped: Vec::new(),
+        backfill: Vec::new(),
         updated_at: Utc::now(),
     });
     state.phase = phase;

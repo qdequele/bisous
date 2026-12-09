@@ -333,7 +333,9 @@ window (a table does not flap).
   and an origin listing more than 10 000 tables is not tracked.
 - **Status**: the proposals still open (not mapped, not dropped) are in
   `discovered_collections` of `GET /syncs/{id}/status`, standalone too.
-  Accepting one is a `PUT /syncs/{id}` with one more stream.
+  Accepting one is a `PUT /syncs/{id}` with one more stream: on Postgres
+  and Supabase that copies the new table alone while the sync keeps its
+  position (`backfilling_collections` shows it until the copy is done).
 - **Privacy**: table names only. No host, column, row count or credential.
 
 ```json

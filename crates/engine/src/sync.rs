@@ -304,6 +304,7 @@ pub async fn run_sync_monitored(
         resync_reason: None,
         filling: Vec::new(),
         dropped: Vec::new(),
+        backfill: Vec::new(),
         updated_at: Utc::now(),
     });
     let live = spec
@@ -518,6 +519,29 @@ impl Runner<'_> {
                 .build(&self.spec.id, &self.spec.source, &self.spec.streams)?;
         self.monitor.lag.clear();
         source.report_lag(self.monitor.lag.clone());
+        // Streams added or changed since the checkpoint (a `PUT`): copied
+        // again alone when the source can do it without losing its
+        // position. Otherwise the sync starts over, as a first one.
+        let mut backfill = if resync || self.state.checkpoint.is_none() {
+            Vec::new()
+        } else {
+            self.pending_backfill()
+        };
+        let copied_alone =
+            backfill.is_empty() || (source.capabilities().snapshot && source.backfill(&backfill));
+        if !copied_alone {
+            info!(
+                sync_id = %self.spec.id,
+                collections = ?backfill,
+                "the source cannot copy a part of the sync again: copying everything"
+            );
+            self.update(|s| {
+                s.checkpoint = None;
+                s.backfill.clear();
+            })
+            .await?;
+            backfill.clear();
+        }
         let resume = if resync {
             None
         } else {
@@ -550,7 +574,7 @@ impl Runner<'_> {
         match opened {
             Opened::Fresh { start } => {
                 info!(sync_id = %self.spec.id, resync, "fresh start");
-                source = self.initial_load(source, kind).await?;
+                source = self.initial_load(source, kind, None).await?;
                 let saved = start.clone();
                 self.update(move |s| {
                     s.checkpoint = Some(saved);
@@ -559,6 +583,8 @@ impl Runner<'_> {
                     s.resyncing = false;
                     s.resync_reason = None;
                     s.filling.clear();
+                    // Everything was copied.
+                    s.backfill.clear();
                 })
                 .await?;
                 self.monitor.checkpointed();
@@ -566,14 +592,27 @@ impl Runner<'_> {
             }
             Opened::Resumed => {
                 info!(sync_id = %self.spec.id, "resumed");
-                for target in self.live.clone() {
-                    guarded(self.cancel, self.deps.sink.ensure_index(&target)).await?;
+                if backfill.is_empty() {
+                    for target in self.live.clone() {
+                        guarded(self.cancel, self.deps.sink.ensure_index(&target)).await?;
+                    }
+                } else {
+                    info!(
+                        sync_id = %self.spec.id,
+                        collections = ?backfill,
+                        "copying the new and changed streams again"
+                    );
+                    // The user's doing, like a first sync: a snapshot.
+                    source = self
+                        .initial_load(source, DocumentKind::Snapshot, Some(&backfill))
+                        .await?;
                 }
                 acks.send_replace(resume);
                 if self.state.phase != SyncPhase::Streaming
                     || self.state.message.is_some()
                     || self.state.resyncing
                     || !self.state.filling.is_empty()
+                    || !self.state.backfill.is_empty()
                 {
                     self.update(|s| {
                         s.phase = SyncPhase::Streaming;
@@ -581,6 +620,7 @@ impl Runner<'_> {
                         s.resyncing = false;
                         s.resync_reason = None;
                         s.filling.clear();
+                        s.backfill.clear();
                     })
                     .await?;
                 }
@@ -595,6 +635,18 @@ impl Runner<'_> {
             .await;
         self.monitor.streaming_stopped();
         streamed.map(|_| ())
+    }
+
+    /// The collections of `SyncState::backfill` that are still mapped, in
+    /// the order of the spec.
+    fn pending_backfill(&self) -> Vec<String> {
+        self.spec
+            .streams
+            .iter()
+            .map(|m| &m.collection)
+            .filter(|c| self.state.backfill.contains(c))
+            .cloned()
+            .collect()
     }
 
     /// Records what `open` found gone from the origin
@@ -636,10 +688,16 @@ impl Runner<'_> {
     /// data, the live index itself when it is empty or when an interrupted
     /// snapshot of this sync was filling it), runs the snapshot when the
     /// source can, then swaps the shadows in.
+    ///
+    /// With `only`, the copy of a part of a sync that keeps its checkpoint
+    /// (`SyncState::backfill`): the source sends these collections alone,
+    /// so the indexes of the others are left as they are, and the state is
+    /// never marked `resyncing` (the next run would start over).
     async fn initial_load(
         &mut self,
         source: Box<dyn Source>,
         kind: DocumentKind,
+        only: Option<&[String]>,
     ) -> Result<Box<dyn Source>, Halt> {
         let snapshot = source.capabilities().snapshot;
         let sink = Arc::clone(&self.deps.sink);
@@ -655,10 +713,13 @@ impl Runner<'_> {
         // nothing that is not this sync's own (`SyncState::filling`).
         let mut filling: Vec<String> = Vec::new();
         for (live, mapping) in self.live.clone().into_iter().zip(&self.spec.streams) {
-            if self.state.dropped.contains(&mapping.collection) {
-                // Gone from the origin: the snapshot sends nothing for it.
-                // Its index keeps the documents it has, never emptied or
-                // replaced by an empty shadow.
+            if self.state.dropped.contains(&mapping.collection)
+                || only.is_some_and(|only| !only.contains(&mapping.collection))
+            {
+                // Gone from the origin, or not part of this copy: the
+                // snapshot sends nothing for it. Its index keeps the
+                // documents it has, never emptied or replaced by an empty
+                // shadow.
                 targets.push(live);
                 continue;
             }
@@ -701,7 +762,7 @@ impl Runner<'_> {
             }
         }
 
-        let resyncing = !swaps.is_empty() || self.state.resyncing;
+        let resyncing = only.is_none() && (!swaps.is_empty() || self.state.resyncing);
         // Saved before the first document is written: an interruption right
         // after it must find the indexes this snapshot was filling.
         self.update(|s| {

@@ -588,6 +588,9 @@ async fn status_json(state: &AppState, scope: &Scope, id: &str) -> ApiResult<Val
         // Mapped collections gone from the origin (a dropped table): the
         // sync streams the others and keeps their indexes as they are.
         "dropped_collections": saved.as_ref().map(|s| s.dropped.clone()).unwrap_or_default(),
+        // Streams added or changed by an update, waiting for their copy or
+        // being copied: the others keep their position.
+        "backfilling_collections": saved.as_ref().map(|s| s.backfill.clone()).unwrap_or_default(),
         // Collections created at the origin since the sync first looked,
         // that it could sync and does not (`crate::sync_discovery`).
         "discovered_collections": crate::sync_discovery::status_json(discovery.as_ref()),

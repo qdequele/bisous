@@ -497,6 +497,32 @@ pub async fn wal_end(sql: &Sql) -> Result<String, SourceError> {
         .ok_or_else(|| SourceError::Transient("the server reports no WAL position".into()))
 }
 
+/// The next transaction id the server will assign: every write transaction
+/// running now has a lower one.
+pub async fn next_xid(sql: &Sql) -> Result<String, SourceError> {
+    let rows = sql
+        .query("SELECT pg_snapshot_xmax(pg_current_snapshot())::text", &[])
+        .await?;
+    rows.first()
+        .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
+        .ok_or_else(|| SourceError::Transient("the server reports no transaction id".into()))
+}
+
+/// Whether every write transaction older than `xid` (a [`next_xid`]) has
+/// ended.
+pub async fn all_ended_before(sql: &Sql, xid: &str) -> Result<bool, SourceError> {
+    let rows = sql
+        .query(
+            "SELECT pg_snapshot_xmin(pg_current_snapshot()) >= CAST($1::text AS xid8)",
+            &[&xid],
+        )
+        .await?;
+    Ok(rows
+        .first()
+        .and_then(|r| r.try_get::<_, Option<bool>>(0).ok().flatten())
+        .unwrap_or(false))
+}
+
 /// Whether backend `pid` is a session of ours: this connector's
 /// application name, logged in as the current role.
 pub async fn is_own_backend(sql: &Sql, pid: i32) -> Result<bool, SourceError> {

@@ -162,6 +162,19 @@ mod tests {
     }
 
     #[test]
+    fn only_mapped_tables_can_be_copied_again() {
+        let f = PlanetScaleSourceFactory::new();
+        let s = spec(json!({"host": "h", "database": "shop", "user": "u", "password": "pw"}));
+        let mut src = f
+            .build_source(&s, &[mapping("shop.orders"), mapping("shop.items")])
+            .unwrap();
+        assert!(src.backfill(&["shop.items".to_owned()]));
+        // Not a table of this sync: the engine copies everything instead.
+        assert!(!src.backfill(&["shop.other".to_owned()]));
+        assert!(!src.backfill(&["elsewhere.items".to_owned()]));
+    }
+
+    #[test]
     fn collections_are_tables_of_the_one_database() {
         let f = PlanetScaleSourceFactory::new();
         let s = spec(json!({"host": "h", "database": "shop", "user": "u", "password": "pw"}));

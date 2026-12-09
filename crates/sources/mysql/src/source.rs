@@ -55,6 +55,9 @@ pub struct MysqlSource {
     pub(crate) position: Option<Position>,
     /// Set by `report_lag`: where `stream` publishes how far behind it is.
     pub(crate) lag: Option<LagReporter>,
+    /// The mapped tables `snapshot` reads after a resume
+    /// (`Source::backfill`); every mapped table otherwise.
+    backfill: Option<BTreeSet<(String, String)>>,
 }
 
 impl std::fmt::Debug for MysqlSource {
@@ -98,6 +101,7 @@ impl MysqlSource {
             tables: tables.into_iter().collect(),
             position: None,
             lag: None,
+            backfill: None,
         })
     }
 
@@ -267,6 +271,23 @@ impl Source for MysqlSource {
             .collect())
     }
 
+    fn backfill(&mut self, collections: &[String]) -> bool {
+        // The binlog carries every table from one position: the tables are
+        // read again while the others keep theirs.
+        let Ok(tables) = collections
+            .iter()
+            .map(|c| split_collection(c))
+            .collect::<Result<BTreeSet<_>, _>>()
+        else {
+            return false;
+        };
+        if !tables.iter().all(|t| self.tables.contains(t)) {
+            return false;
+        }
+        self.backfill = Some(tables);
+        true
+    }
+
     async fn open(&mut self, resume: Option<Checkpoint>) -> Result<Opened, SourceError> {
         self.position = None;
         let mut conn = self.connect().await?;
@@ -353,6 +374,14 @@ impl Source for MysqlSource {
             .await
             .map_err(map_err)?;
         for schema in &schemas {
+            let key = (schema.database.clone(), schema.table.clone());
+            if self
+                .backfill
+                .as_ref()
+                .is_some_and(|only| !only.contains(&key))
+            {
+                continue;
+            }
             if !snapshot_table(
                 &mut conn,
                 schema,
@@ -494,6 +523,24 @@ mod tests {
 
     fn mapping(collection: &str) -> StreamMapping {
         serde_json::from_value(json!({"collection": collection, "index": "i"})).unwrap()
+    }
+
+    #[test]
+    fn only_mapped_tables_can_be_copied_again() {
+        let mut src = MysqlSource::new(
+            "sync-1",
+            &spec(json!({"host": "h", "user": "u", "password": "secret-pw"})),
+            &[mapping("shop.items"), mapping("shop.users")],
+        )
+        .unwrap();
+        assert!(src.backfill(&["shop.users".to_owned()]));
+        assert_eq!(
+            src.backfill,
+            Some(BTreeSet::from([("shop".to_owned(), "users".to_owned())]))
+        );
+        // Not a table of this sync: the engine copies everything instead.
+        assert!(!src.backfill(&["shop.other".to_owned()]));
+        assert!(!src.backfill(&["nodatabase".to_owned()]));
     }
 
     #[test]

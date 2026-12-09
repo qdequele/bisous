@@ -25,6 +25,11 @@ use crate::pgoutput::{Decoded, Decoder, KeyColumns, Mapped};
 /// Rows per `FETCH` during the snapshot: the most rows held in memory.
 const SNAPSHOT_BATCH: usize = 500;
 const CURSOR: &str = "meili_connect_snapshot";
+/// How often a copy made after a resume looks whether the transactions
+/// that were open when it was asked have ended, and after how long it says
+/// in the log that it is waiting.
+const OPEN_TRANSACTIONS_POLL: Duration = Duration::from_millis(200);
+const OPEN_TRANSACTIONS_NOTICE: Duration = Duration::from_secs(10);
 /// How many times `teardown` tries to free and drop the slot (250 ms apart).
 const TEARDOWN_ATTEMPTS: usize = 20;
 /// Oldest supported server. `pgwire-replication` always asks pgoutput for
@@ -106,6 +111,10 @@ pub struct PostgresSource {
     /// Mapped tables the last open found gone (`Source::dropped`): taken
     /// out of `targets`, so nothing else sees them.
     dropped: Vec<String>,
+    /// The mapped tables to copy again after a resume (`Source::backfill`),
+    /// by canonical name. A resume adds them to the publication, and
+    /// `snapshot` then reads them alone.
+    backfill: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for PostgresSource {
@@ -154,6 +163,7 @@ impl PostgresSource {
             start: None,
             lag: None,
             dropped: Vec::new(),
+            backfill: BTreeSet::new(),
         }
     }
 
@@ -338,10 +348,35 @@ impl PostgresSource {
             }
             Some(have) => {
                 let missing: Vec<&String> = wanted.difference(&have).collect();
-                if !missing.is_empty() {
+                if missing.is_empty() {
+                    // Nothing to add.
+                } else if !missing.iter().all(|t| self.backfill.contains(*t)) {
                     return Err(SourceError::PositionLost(format!(
                         "publication {publication} does not cover {missing:?}: a resync adds them"
                     )));
+                } else if !self.settings.manage_publication {
+                    return Err(SourceError::Config(format!(
+                        "publication {publication} does not cover {missing:?}: it is managed \
+                         outside meili-connect (manage_publication: false), add them to it"
+                    )));
+                } else {
+                    // Tables added to the sync, about to be copied
+                    // (`Source::backfill`): published from here on. The
+                    // stream has what is written from now on; the copy
+                    // waits for the transactions that were writing before
+                    // (`wait_for_open_transactions`) and reads the rest.
+                    let marker = catalog::marker(&self.settings.sync_id);
+                    let ours = catalog::publication_comment(sql, &publication).await?
+                        == Some(Some(marker.clone()));
+                    if !ours {
+                        return Err(SourceError::Config(format!(
+                            "publication {publication} was not created by this sync and does \
+                             not cover {missing:?}: it is never changed, add them to it"
+                        )));
+                    }
+                    catalog::ensure_publication(sql, &publication, &marker, &self.table_list())
+                        .await?;
+                    tracing::info!(%publication, added = ?missing, "added tables to the publication");
                 }
             }
         }
@@ -483,12 +518,52 @@ impl PostgresSource {
         }
     }
 
+    /// Waits until every write transaction open now has ended. A copy made
+    /// after a resume needs it: a table just added to the publication is
+    /// streamed only for what is written after that, so a transaction that
+    /// wrote to it before and is still open would be in neither the stream
+    /// (decoded as not published) nor a copy that started before its
+    /// commit. A slot's exported snapshot waits the same way when the slot
+    /// is created. Asked before every such copy, not only when this open
+    /// changed the publication: an earlier, interrupted run may have.
+    /// `false` when cancelled.
+    async fn wait_for_open_transactions(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<bool, SourceError> {
+        let sql = self.db()?;
+        let horizon = catalog::next_xid(sql).await?;
+        let started = std::time::Instant::now();
+        let mut said = false;
+        loop {
+            if catalog::all_ended_before(sql, &horizon).await? {
+                return Ok(true);
+            }
+            if !said && started.elapsed() >= OPEN_TRANSACTIONS_NOTICE {
+                said = true;
+                tracing::info!(
+                    slot = %self.settings.slot,
+                    "waiting for the transactions open on the server to end before copying \
+                     the added tables"
+                );
+            }
+            tokio::select! {
+                () = cancel.cancelled() => return Ok(false),
+                () = tokio::time::sleep(OPEN_TRANSACTIONS_POLL) => {}
+            }
+        }
+    }
+
+    /// Reads the mapped tables in one `REPEATABLE READ` transaction: with
+    /// `import`, in the snapshot the slot exported at its creation (a first
+    /// copy, every table); without, in a snapshot of now and for the tables
+    /// of `only` alone (`Source::backfill`).
     async fn snapshot_tables(
         &mut self,
-        snapshot: &str,
+        import: Option<Pending>,
+        only: Option<&BTreeSet<String>>,
         events: &EventSender,
         cancel: &CancellationToken,
-        session: ReplicationClient,
     ) -> Result<bool, SourceError> {
         let sql = self
             .sql
@@ -497,12 +572,21 @@ impl PostgresSource {
         // The transaction sits idle whenever the engine applies
         // back-pressure, for as long as it takes: no origin-side timeout may
         // kill it (a killed snapshot restarts from scratch).
+        let (session, import_snapshot) = match import {
+            Some(Pending { session, snapshot }) => (
+                Some(session),
+                format!(
+                    "SET TRANSACTION SNAPSHOT {};",
+                    ident::quote_literal(&snapshot)
+                ),
+            ),
+            None => (None, String::new()),
+        };
         sql.simple(&format!(
-            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT {};
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; {import_snapshot}
              SET LOCAL idle_in_transaction_session_timeout = 0;
              SET LOCAL statement_timeout = 0;
-             SET LOCAL lock_timeout = 0",
-            ident::quote_literal(snapshot)
+             SET LOCAL lock_timeout = 0"
         ))
         .await?;
         // The snapshot is imported: the exporting session is no longer
@@ -511,6 +595,9 @@ impl PostgresSource {
 
         let tables = catalog::tables(sql, self.version, Some(&self.table_list())).await?;
         for target in &self.targets {
+            if only.is_some_and(|only| !only.contains(&target.canonical())) {
+                continue;
+            }
             let info = tables
                 .iter()
                 .find(|t| t.schema == target.schema && t.table == target.table)
@@ -690,6 +777,19 @@ impl Source for PostgresSource {
         self.dropped.clone()
     }
 
+    fn backfill(&mut self, collections: &[String]) -> bool {
+        // One LSN for the whole database: the tables are read again while
+        // the slot keeps its position for the others.
+        self.backfill = collections
+            .iter()
+            .map(|c| {
+                let (schema, table) = ident::split_collection(c);
+                format!("{schema}.{table}")
+            })
+            .collect();
+        true
+    }
+
     async fn discover(&mut self) -> Result<Vec<CollectionInfo>, SourceError> {
         self.connect().await?;
         let tables = catalog::tables(self.db()?, self.version, None).await?;
@@ -725,13 +825,29 @@ impl Source for PostgresSource {
         events: EventSender,
         cancel: CancellationToken,
     ) -> Result<(), SourceError> {
-        let Pending { session, snapshot } = self
-            .pending
-            .take()
-            .ok_or_else(|| SourceError::Fatal("snapshot called without a fresh open".into()))?;
-        let finished = self
-            .snapshot_tables(&snapshot, &events, &cancel, session)
-            .await;
+        let finished = match self.pending.take() {
+            Some(pending) => {
+                self.snapshot_tables(Some(pending), None, &events, &cancel)
+                    .await
+            }
+            // After a resume: the tables to copy again, and no other.
+            None if self.start.is_some() && !self.backfill.is_empty() => {
+                let only = self.backfill.clone();
+                match self.wait_for_open_transactions(&cancel).await {
+                    Ok(true) => {
+                        self.snapshot_tables(None, Some(&only), &events, &cancel)
+                            .await
+                    }
+                    Ok(false) => return Ok(()),
+                    Err(e) => Err(e),
+                }
+            }
+            None => {
+                return Err(SourceError::Fatal(
+                    "snapshot called without a fresh open".into(),
+                ));
+            }
+        };
         match finished {
             Ok(true) => Ok(()),
             Ok(false) => {

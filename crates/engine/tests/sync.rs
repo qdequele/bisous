@@ -782,6 +782,7 @@ fn interrupted_resync(reason: ResyncReason) -> SyncState {
         resync_reason: Some(reason),
         filling: Vec::new(),
         dropped: Vec::new(),
+        backfill: Vec::new(),
         updated_at: chrono::Utc::now(),
     }
 }
@@ -839,6 +840,7 @@ fn interrupted_first_copy(phase: SyncPhase, message: Option<&str>) -> SyncState 
         resync_reason: None,
         filling: vec![INDEX.into()],
         dropped: Vec::new(),
+        backfill: Vec::new(),
         updated_at: chrono::Utc::now(),
     }
 }
@@ -1217,4 +1219,196 @@ async fn a_first_sync_refuses_a_table_that_does_not_exist() {
     }
     assert_eq!(h.origin.state().snapshots, 0);
     assert!(h.sink.docs(INDEX).is_empty());
+}
+
+// ------------------------------------- a stream is added or changed (PUT)
+
+/// What a `PUT` that added or changed the `lists` stream leaves: the
+/// checkpoint, and the collection to copy again.
+fn ask_backfill(h: &Harness) {
+    h.store
+        .inner()
+        .states
+        .get_mut(SYNC_ID)
+        .expect("state")
+        .backfill = vec![LISTS.into()];
+}
+
+fn usage_snapshot(h: &Harness) -> u64 {
+    h.store
+        .inner()
+        .usage
+        .get(SYNC_ID)
+        .map_or(0, |u| u.documents_snapshot)
+}
+
+/// A stream whose mapping changed is copied again on its own, into a
+/// shadow of its index: the checkpoint is kept, and the other stream's
+/// index is neither read again nor rebuilt.
+#[tokio::test]
+async fn a_changed_stream_is_copied_again_alone() {
+    let h = Harness::new();
+    synced_two_tables(&h).await;
+    let checkpoint = h.store.checkpoint(SYNC_ID).expect("checkpoint");
+    assert_eq!(usage_snapshot(&h), 4);
+    // What the old mapping left in the index and the new one does not.
+    h.sink
+        .state()
+        .indexes
+        .get_mut(LISTS_INDEX)
+        .expect("index")
+        .docs
+        .insert("99".into(), doc(json!({"id": 99, "stale": true})));
+    h.origin.state().can_backfill = true;
+    ask_backfill(&h);
+
+    let (cancel, handle) = spawn(&h, two_tables(), options());
+    wait_for("copied again", 5, || {
+        h.origin.state().snapshots == 2
+            && h.store
+                .state(SYNC_ID)
+                .is_some_and(|s| s.phase == SyncPhase::Streaming && s.backfill.is_empty())
+    })
+    .await;
+    // The stream goes on from the kept position, for both tables.
+    h.origin
+        .tx(vec![upsert(3, json!({"name": "p3"})), list_row(3)]);
+    wait_synced(&h).await;
+    wait_for("lists streamed", 5, || h.sink.docs(LISTS_INDEX).len() == 3).await;
+    stop(cancel, handle).await;
+
+    let origin = h.origin.state();
+    assert_eq!(origin.backfills, vec![vec![LISTS.to_owned()]]);
+    assert_eq!(
+        origin.opens.last().cloned().flatten().map(|c| pos(&c)),
+        Some(checkpoint),
+        "resumed from the checkpoint it had"
+    );
+    drop(origin);
+    let state = h.store.state(SYNC_ID).expect("state");
+    assert!(!state.resyncing);
+    assert!(state.filling.is_empty());
+    assert!(!h.sink.docs(LISTS_INDEX).contains_key("99"), "rebuilt");
+    let calls = h.sink.calls();
+    assert!(
+        calls.contains(&format!(
+            "swap {LISTS_INDEX} {}",
+            shadow_index_uid(LISTS_INDEX, SYNC_ID)
+        )),
+        "{calls:?}"
+    );
+    let other = shadow_index_uid(INDEX, SYNC_ID);
+    assert!(
+        !calls.iter().any(|c| c.contains(&other)),
+        "the other index is left alone: {calls:?}"
+    );
+    // Only the two rows of the copied table are metered as a snapshot.
+    assert_eq!(usage_snapshot(&h), 6);
+    h.assert_acks_sound();
+}
+
+/// A stream added to a running sync fills its new index in place, while
+/// the sync keeps its position.
+#[tokio::test]
+async fn an_added_stream_is_copied_and_the_others_keep_their_position() {
+    let h = Harness::new();
+    seed_rows(&h, 1..=2);
+    let (cancel, handle) = spawn(&h, spec(), options());
+    wait_synced(&h).await;
+    stop(cancel, handle).await;
+    let checkpoint = h.store.checkpoint(SYNC_ID).expect("checkpoint");
+
+    h.origin.seed(vec![list_row(1), list_row(2)]);
+    h.origin.state().can_backfill = true;
+    ask_backfill(&h);
+    let (cancel, handle) = spawn(&h, two_tables(), options());
+    wait_for("the new table is copied", 5, || {
+        h.sink.docs(LISTS_INDEX).len() == 2
+            && h.store
+                .state(SYNC_ID)
+                .is_some_and(|s| s.phase == SyncPhase::Streaming && s.backfill.is_empty())
+    })
+    .await;
+    stop(cancel, handle).await;
+
+    assert_eq!(
+        h.origin
+            .state()
+            .opens
+            .last()
+            .cloned()
+            .flatten()
+            .map(|c| pos(&c)),
+        Some(checkpoint)
+    );
+    let calls = h.sink.calls();
+    assert!(
+        !calls.iter().any(|c| c.contains("__connect_")),
+        "no shadow: the new index was empty, the other is left alone: {calls:?}"
+    );
+    assert_eq!(h.sink.docs(INDEX).len(), 2);
+    assert_eq!(usage_snapshot(&h), 4);
+}
+
+/// A copy interrupted half way keeps its request: the next run starts it
+/// again, still from the checkpoint.
+#[tokio::test]
+async fn an_interrupted_partial_copy_starts_again() {
+    let h = Harness::new();
+    synced_two_tables(&h).await;
+    let checkpoint = h.store.checkpoint(SYNC_ID).expect("checkpoint");
+    h.origin.state().can_backfill = true;
+    h.origin.state().snapshot_delay = Duration::from_millis(200);
+    ask_backfill(&h);
+
+    let (cancel, handle) = spawn(&h, two_tables(), options());
+    wait_for("copying", 5, || {
+        h.store.phase(SYNC_ID) == Some(SyncPhase::Snapshotting)
+    })
+    .await;
+    stop(cancel, handle).await;
+    let state = h.store.state(SYNC_ID).expect("state");
+    assert_eq!(state.backfill, vec![LISTS.to_owned()]);
+    assert_eq!(h.store.checkpoint(SYNC_ID), Some(checkpoint));
+    assert!(!state.resyncing, "the next run must not start over");
+    assert_eq!(h.sink.docs(LISTS_INDEX).len(), 2, "still serving");
+
+    h.origin.state().snapshot_delay = Duration::ZERO;
+    let (cancel, handle) = spawn(&h, two_tables(), options());
+    wait_for("copied", 5, || {
+        h.store
+            .state(SYNC_ID)
+            .is_some_and(|s| s.phase == SyncPhase::Streaming && s.backfill.is_empty())
+    })
+    .await;
+    stop(cancel, handle).await;
+    assert_eq!(h.origin.state().snapshots, 3);
+    assert_eq!(h.sink.docs(LISTS_INDEX).len(), 2);
+}
+
+/// A source that cannot copy a part of a sync (no single position for the
+/// whole origin) starts over: everything is copied again, as before.
+#[tokio::test]
+async fn a_source_that_cannot_copy_a_part_copies_everything() {
+    let h = Harness::new();
+    synced_two_tables(&h).await;
+    ask_backfill(&h);
+
+    let (cancel, handle) = spawn(&h, two_tables(), options());
+    wait_for("copied again", 5, || {
+        h.origin.state().snapshots == 2
+            && h.store.state(SYNC_ID).is_some_and(|s| {
+                s.phase == SyncPhase::Streaming && s.backfill.is_empty() && !s.resyncing
+            })
+    })
+    .await;
+    stop(cancel, handle).await;
+
+    assert_eq!(h.origin.state().opens.last(), Some(&None), "a fresh open");
+    let calls = h.sink.calls();
+    for index in [INDEX, LISTS_INDEX] {
+        let swap = format!("swap {index} {}", shadow_index_uid(index, SYNC_ID));
+        assert!(calls.contains(&swap), "{index} is rebuilt: {calls:?}");
+    }
+    assert_eq!(usage_snapshot(&h), 8);
 }
