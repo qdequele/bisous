@@ -368,6 +368,32 @@ pub trait UsageLedger: Send + Sync {
     ) -> Result<Vec<UsageRow>, RepoError>;
 }
 
+/// A collection that appeared at a sync's origin after the sync first
+/// looked: a table nobody mapped yet, proposed to the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredCollection {
+    /// Same naming as `StreamMapping::collection`.
+    pub name: String,
+    pub discovered_at: DateTime<Utc>,
+    /// Whether the Lab was told (`sync.collections_discovered` reached the
+    /// outbox). Always `false` without the Lab.
+    #[serde(default)]
+    pub announced: bool,
+}
+
+/// What a sync has seen at its origin, written whole by the discovery
+/// probe of the server (`sync_discovery`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncDiscovery {
+    /// The collections accounted for: every one listed at the first probe,
+    /// then each new one once it can be synced. Never proposed again.
+    pub seen: Vec<String>,
+    /// The proposals: new since the first probe, still at the origin, not
+    /// mapped by the sync. Oldest first.
+    pub discovered: Vec<DiscoveredCollection>,
+    pub probed_at: DateTime<Utc>,
+}
+
 /// Sync specs and their per-sync data, scoped by tenant.
 #[async_trait]
 pub trait SyncRepository: Send + Sync {
@@ -446,6 +472,23 @@ pub trait SyncRepository: Send + Sync {
     /// How many syncs of every scope are in each phase (a sync that never
     /// ran is `Pending`). Phases without a sync are absent. For metrics.
     async fn phase_counts(&self) -> Result<Vec<(SyncPhase, u64)>, RepoError>;
+
+    /// What the sync has seen at its origin; `None` until its first
+    /// discovery probe. Not scoped: the caller checks who owns the sync.
+    async fn discovery(&self, sync_id: &str) -> Result<Option<SyncDiscovery>, RepoError>;
+
+    /// Replace what the sync has seen at its origin. Fails with
+    /// [`RepoError::NotFound`] for a sync that does not exist (deleted
+    /// while it was probed); deleting the sync deletes it.
+    async fn save_discovery(
+        &self,
+        sync_id: &str,
+        discovery: &SyncDiscovery,
+    ) -> Result<(), RepoError>;
+
+    /// Forget what the sync has seen at its origin (it reads another one
+    /// now): its next probe starts over. Nothing to forget is fine.
+    async fn clear_discovery(&self, sync_id: &str) -> Result<(), RepoError>;
 }
 
 /// Transactional outbox of Lab events (`usage.recorded`).
@@ -867,6 +910,48 @@ pub(crate) mod test_support {
             .unwrap();
         assert_eq!(store.count_dead_letters(Some("t"), "b").await.unwrap(), 2);
         assert!(store.count_dead_letters(None, "b").await.is_err(), "scoped");
+    }
+
+    /// What both stores must do with a sync's discovery: nothing until
+    /// saved, replaced whole, refused for an unknown sync, gone with it.
+    pub async fn discovery_contract<S>(store: &S)
+    where
+        S: crate::SyncRepository,
+    {
+        use crate::{DiscoveredCollection, RepoError, SyncDiscovery};
+        store
+            .create_sync(Some("t"), &spec("d", Some("t"), "d"))
+            .await
+            .unwrap();
+        assert_eq!(store.discovery("d").await.unwrap(), None);
+        let mut seen = SyncDiscovery {
+            seen: vec!["public.orders".into(), "public.users".into()],
+            discovered: Vec::new(),
+            probed_at: now(),
+        };
+        store.save_discovery("d", &seen).await.unwrap();
+        assert_eq!(store.discovery("d").await.unwrap(), Some(seen.clone()));
+        seen.seen.push("public.\"We\"ird, {name}".into());
+        seen.discovered.push(DiscoveredCollection {
+            name: "public.\"We\"ird, {name}".into(),
+            discovered_at: now(),
+            announced: true,
+        });
+        seen.probed_at = now();
+        store.save_discovery("d", &seen).await.unwrap();
+        assert_eq!(store.discovery("d").await.unwrap(), Some(seen.clone()));
+        assert!(matches!(
+            store.save_discovery("nope", &seen).await,
+            Err(RepoError::NotFound(_))
+        ));
+        assert_eq!(store.discovery("nope").await.unwrap(), None);
+        store.clear_discovery("d").await.unwrap();
+        assert_eq!(store.discovery("d").await.unwrap(), None);
+        store.clear_discovery("d").await.unwrap();
+        store.clear_discovery("nope").await.unwrap();
+        store.save_discovery("d", &seen).await.unwrap();
+        store.delete_sync(Some("t"), "d").await.unwrap();
+        assert_eq!(store.discovery("d").await.unwrap(), None);
     }
 
     /// Progress of a batch: counters only, no units.

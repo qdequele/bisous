@@ -117,6 +117,12 @@ async fn usage_is_durable_per_lane() {
     crate::test_support::ledger_contract(&store).await;
 }
 
+#[tokio::test]
+async fn discovery() {
+    let Some(store) = store().await else { return };
+    crate::test_support::discovery_contract(&store).await;
+}
+
 /// The row's age is stored with it (`pending_since`): it survives a
 /// restart, and the upsert never makes it younger.
 #[tokio::test]

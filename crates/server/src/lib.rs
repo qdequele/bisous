@@ -20,6 +20,7 @@ pub mod redact;
 pub mod registry;
 pub mod routes;
 pub mod state;
+pub mod sync_discovery;
 pub mod sync_events;
 pub mod sync_health;
 pub mod tinybird;
@@ -399,6 +400,14 @@ pub async fn run() -> Result<(), String> {
         tasks.push(tokio::spawn(sync_health::run(
             Arc::clone(&state.manager),
             config.sync_health,
+            background.child_token(),
+        )));
+    }
+    // With or without the Lab: the proposals are on the status either way.
+    if !config.sync_discovery_interval.is_zero() {
+        tasks.push(tokio::spawn(sync_discovery::run(
+            Arc::clone(&state.manager),
+            config.sync_discovery_interval,
             background.child_token(),
         )));
     }

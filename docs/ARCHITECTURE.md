@@ -28,7 +28,7 @@ Crawler (scrapix).
 | `core` | Contracts only: `Change`, `Checkpoint`, `Source` (with `report_lag` and `retention`), `SourceFactory` (with `endpoints`), `Sink`, `StateStore` (`record_progress` takes a `Progress` with its `Usage`), `SyncSpec`, errors, `Secret`, `document_id`, `Lag` / `LagReporter`, and `HostPolicy`. No I/O but the DNS lookup of `HostPolicy`. |
 | `sink` | `MeiliSink`: NDJSON batches, task polling, poison-document bisection, swap, settings copy. |
 | `engine` | `run_sync`: drives one sync through its lifecycle; `Supervisor`: runs many, restarts with backoff. Depends on the three traits only. |
-| `store` | Postgres (`sqlx`): sync specs with sealed secrets, `SyncState`, dead letters, progress counters and units, pending usage, the events outbox (one lane per consumer). Also an in-memory store for tests and single-node trials. |
+| `store` | Postgres (`sqlx`): sync specs with sealed secrets, `SyncState`, dead letters, progress counters and units, pending usage, what each sync has seen at its origin (`SyncDiscovery`), the events outbox (one lane per consumer). Also an in-memory store for tests and single-node trials. |
 | `sources/*` | One crate per origin, each exporting a `SourceFactory`. |
 | `server` | Binary `meili-connect`: axum API, auth, supervisor wiring, Lab seams. |
 
@@ -146,6 +146,48 @@ nothing measurable. The server's health probe (`crate::sync_health`) calls
 it through the guarded registry (host policy applied) for Lab tenants'
 Postgres and Supabase syncs, a few at a time with a time limit, and
 reports `sync.health_changed`.
+
+## New collections (`server::sync_discovery`)
+
+Logical replication carries no DDL: a table created at the origin never
+shows in the stream. So the server asks. Every
+`SYNC_DISCOVERY_INTERVAL_SECS` it calls `Source::discover` for each
+Postgres or Supabase sync that is streaming or snapshotting, tenant's or
+global, the way the health probe measures a slot: a fresh source value that
+is never opened, through the guarded registry (host policy applied), a few
+at a time with a time limit. The running source is never touched.
+
+What a sync has seen is one row per sync in the store
+(`store::SyncDiscovery`, table `sync_discovery`):
+
+- `seen`: every collection listed at the first probe, which proposes
+  nothing (what existed before is never announced), then each new one once
+  it can be synced. A name gone from the origin leaves.
+- `discovered`: the proposals. A collection enters when it has a key, was
+  not in `seen`, is not mapped, and lives where the sync already reads (a
+  schema of one of its mapped tables). It leaves when it is mapped (a `PUT`
+  prunes it at once) or dropped. The 100 newest are kept; an origin listing
+  more than 10 000 collections is not tracked.
+
+The proposals are `discovered_collections` on the status, with or without
+the Lab. For a Lab tenant's sync they are also sent once as
+`sync.collections_discovered`, straight into the events outbox
+(`SyncEvents::enqueue_now`, no settle window); a proposal is marked
+announced only when that enqueue succeeded, so a full outbox delays the
+event to the next probe instead of losing it. At least once: a crash
+between the enqueue and the save sends it again.
+
+The row is reconciled under the sync's lock (`SyncManager::locked_row`),
+and the result is dropped when the origin changed while it was listed. A
+`PUT` to another origin deletes the row (the next probe seeds again); a
+deleted sync takes it along (foreign key).
+
+Other connectors could follow with the same code and no new contract:
+MySQL and PlanetScale (tables of the mapped database), MongoDB
+(collections of the mapped database), Firestore (root collections).
+`supported` and `namespace` in `sync_discovery` are the two places to
+extend. Kafka and DynamoDB list a whole cluster or account, where "new"
+means little without a scope rule of their own.
 
 ## Sources
 

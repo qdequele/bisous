@@ -22,8 +22,8 @@ use uuid::Uuid;
 use crate::{
     BootSync, DailyProgress, DeadLetterLimits, DeadLetterPage, DrainOutcome, EventBuilder,
     LabOutbox, Lane, OutboxEvent, OutboxLease, PendingUsage, RepoError, RetryBackoff,
-    StoredDeadLetter, StoredSync, SyncRepository, SyncRow, UnreadableSync, UsageDrain, UsageLedger,
-    UsageRow, billable, bound_letter, lane_mask, lanes_of, validate_spec,
+    StoredDeadLetter, StoredSync, SyncDiscovery, SyncRepository, SyncRow, UnreadableSync,
+    UsageDrain, UsageLedger, UsageRow, billable, bound_letter, lane_mask, lanes_of, validate_spec,
 };
 
 /// A pending usage row and when its first usage was recorded (after the
@@ -47,6 +47,7 @@ struct Inner {
     /// Test hook: rows reported as unreadable, like a Postgres row sealed
     /// with another key.
     unreadable: std::collections::HashSet<String>,
+    discovery: HashMap<String, SyncDiscovery>,
 }
 
 struct OutboxRow {
@@ -367,6 +368,7 @@ impl SyncRepository for MemStore {
         inner.states.remove(id);
         inner.dead_letters.retain(|_, d| d.sync_id != id);
         inner.progress.retain(|(sync_id, _), _| sync_id != id);
+        inner.discovery.remove(id);
         Ok(())
     }
 
@@ -468,6 +470,30 @@ impl SyncRepository for MemStore {
             }
         }
         Ok(counts)
+    }
+
+    async fn discovery(&self, sync_id: &str) -> Result<Option<SyncDiscovery>, RepoError> {
+        Ok(self.lock()?.discovery.get(sync_id).cloned())
+    }
+
+    async fn save_discovery(
+        &self,
+        sync_id: &str,
+        discovery: &SyncDiscovery,
+    ) -> Result<(), RepoError> {
+        let mut inner = self.lock()?;
+        if !inner.syncs.contains_key(sync_id) {
+            return Err(RepoError::NotFound(format!("sync {sync_id}")));
+        }
+        inner
+            .discovery
+            .insert(sync_id.to_owned(), discovery.clone());
+        Ok(())
+    }
+
+    async fn clear_discovery(&self, sync_id: &str) -> Result<(), RepoError> {
+        self.lock()?.discovery.remove(sync_id);
+        Ok(())
     }
 
     async fn progress(
@@ -1032,6 +1058,11 @@ mod tests {
     #[tokio::test]
     async fn usage_is_durable_per_lane() {
         crate::test_support::ledger_contract(&MemStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn discovery() {
+        crate::test_support::discovery_contract(&MemStore::new()).await;
     }
 
     #[tokio::test]
