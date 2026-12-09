@@ -58,6 +58,11 @@ struct Probe {
     retention_calls: AtomicUsize,
     /// The collections each snapshot copied, in order.
     snapshots: std::sync::Mutex<Vec<Vec<String>>>,
+    /// What `discover` lists (`None`: `public.items` alone), whether it
+    /// fails, and the sync ids it was called for.
+    collections: std::sync::Mutex<Option<Vec<CollectionInfo>>>,
+    discover_fails: AtomicBool,
+    discovered_for: std::sync::Mutex<Vec<String>>,
 }
 
 struct FakeSources(Arc<Probe>);
@@ -160,6 +165,19 @@ impl Source for FakeSource {
     async fn discover(&mut self) -> Result<Vec<CollectionInfo>, SourceError> {
         if self.config.get("slow").is_some() {
             tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+        self.probe
+            .discovered_for
+            .lock()
+            .unwrap()
+            .push(self.sync_id.clone());
+        if self.probe.discover_fails.load(Ordering::SeqCst) {
+            return Err(SourceError::Transient(
+                "connect to 10.0.0.5: refused".into(),
+            ));
+        }
+        if let Some(listed) = self.probe.collections.lock().unwrap().clone() {
+            return Ok(listed);
         }
         Ok(vec![CollectionInfo {
             name: "public.items".into(),
@@ -4365,4 +4383,305 @@ async fn health_crossings_become_sync_health_events_for_tenant_syncs() {
         sync_health::probe_retention(&manager, &config, &cancel).await,
         0
     );
+}
+
+/// A table the fake origin lists.
+fn listed(name: &str, key: &[&str]) -> CollectionInfo {
+    CollectionInfo {
+        name: name.into(),
+        key: key.iter().map(|k| (*k).to_owned()).collect(),
+        fields: vec![],
+        estimated_rows: None,
+    }
+}
+
+/// The `sync.collections_discovered` events in the outbox, each checked
+/// against the contract, then marked sent.
+async fn discovery_events(a: &App) -> Vec<Value> {
+    let lease = a
+        .store
+        .lease_events(100, Duration::from_secs(60))
+        .await
+        .unwrap();
+    a.store
+        .mark_events_sent(
+            lease.token,
+            &lease.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+    lease
+        .events
+        .into_iter()
+        .inspect(|e| crate::sync_events::tests::assert_valid(&e.payload, e.id))
+        .filter(|e| e.payload["type"] == crate::sync_discovery::EVENT_TYPE)
+        .map(|e| e.payload)
+        .collect()
+}
+
+async fn discovered(a: &App, id: &str, headers: &[(&'static str, String)]) -> Vec<String> {
+    let (status, body) = call(
+        &a.router,
+        "GET",
+        &format!("/syncs/{id}/status"),
+        headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["discovered_collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            assert!(c["discovered_at"].is_string(), "{c}");
+            c["name"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+async fn streaming_as(a: &App, id: &str, headers: &[(&'static str, String)]) {
+    let uri = format!("/syncs/{id}/status");
+    wait_for(async || call(&a.router, "GET", &uri, headers, None).await.1["phase"] == "streaming")
+        .await;
+}
+
+/// The discovery probe lists the origin of running syncs, seeds what
+/// exists silently, proposes a table created later on the status of every
+/// sync and, for a Lab tenant's, in one `sync.collections_discovered`
+/// event, once.
+#[tokio::test]
+async fn a_table_created_at_the_origin_is_proposed_once() {
+    use crate::sync_discovery;
+    const TEAM: &str = "0190c5a0-0000-7000-8000-00000000000c";
+    let a = app(locked());
+    let manager = Arc::clone(&a.state.manager);
+    let cancel = CancellationToken::new();
+    let id = create(&a, &lab(TEAM), "s").await;
+    let global = create(&a, &admin(), "g").await;
+    streaming_as(&a, &id, &lab(TEAM)).await;
+    streaming_as(&a, &global, &admin()).await;
+    assert!(
+        discovered(&a, &id, &lab(TEAM)).await.is_empty(),
+        "no probe yet"
+    );
+
+    // First probe: what exists is recorded, nothing is proposed.
+    let origin = |extra: &[CollectionInfo]| {
+        let mut all = vec![
+            listed("public.items", &["id"]),
+            listed("public.users", &["id"]),
+            listed("public.audit", &[]),
+        ];
+        all.extend_from_slice(extra);
+        *a.probe.collections.lock().unwrap() = Some(all);
+    };
+    origin(&[]);
+    assert_eq!(sync_discovery::probe(&manager, &cancel).await, 2);
+    assert!(discovery_events(&a).await.is_empty());
+    assert!(discovered(&a, &id, &lab(TEAM)).await.is_empty());
+    assert!(discovered(&a, &global, &admin()).await.is_empty());
+
+    // Tables appear: one that can be synced, one without a key, one in a
+    // schema the sync does not read.
+    origin(&[
+        listed("public.invoices", &["id"]),
+        listed("public.scratch", &[]),
+        listed("auth.sessions", &["id"]),
+    ]);
+    assert_eq!(sync_discovery::probe(&manager, &cancel).await, 2);
+    let sent = discovery_events(&a).await;
+    assert_eq!(sent.len(), 1, "the tenant's sync only: {sent:?}");
+    assert_eq!(sent[0]["account_id"], TEAM);
+    assert_eq!(sent[0]["product"], "connect");
+    assert_eq!(
+        sent[0]["data"],
+        json!({"sync_id": id, "sync_name": "postgres → items", "source_kind": "postgres",
+               "collections": ["public.invoices"], "total": 1})
+    );
+    let text = sent[0].to_string();
+    assert!(
+        !text.contains("db:5432") && !text.contains(SECRET_MARK),
+        "no host, no secret: {text}"
+    );
+    assert_eq!(discovered(&a, &id, &lab(TEAM)).await, ["public.invoices"]);
+    assert_eq!(
+        discovered(&a, &global, &admin()).await,
+        ["public.invoices"],
+        "standalone: on the status, no event"
+    );
+    // Another team's call sees nothing of it.
+    let (status, _) = call(
+        &a.router,
+        "GET",
+        &format!("/syncs/{id}/status"),
+        &lab("0190c5a0-0000-7000-8000-00000000000d"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Again, and after a failing probe: told once, still proposed.
+    assert_eq!(sync_discovery::probe(&manager, &cancel).await, 2);
+    a.probe.discover_fails.store(true, Ordering::SeqCst);
+    assert_eq!(sync_discovery::probe(&manager, &cancel).await, 0);
+    a.probe.discover_fails.store(false, Ordering::SeqCst);
+    assert!(discovery_events(&a).await.is_empty());
+    assert_eq!(discovered(&a, &id, &lab(TEAM)).await, ["public.invoices"]);
+    let stored = a.store.discovery(&id).await.unwrap().unwrap();
+    assert!(stored.discovered[0].announced);
+    assert!(
+        !a.store
+            .discovery(&global)
+            .await
+            .unwrap()
+            .unwrap()
+            .discovered[0]
+            .announced,
+        "nobody was told about the global sync's"
+    );
+
+    // The table gets its key: proposed then, in its own event.
+    origin(&[
+        listed("public.invoices", &["id"]),
+        listed("public.scratch", &["id"]),
+        listed("auth.sessions", &["id"]),
+    ]);
+    sync_discovery::probe(&manager, &cancel).await;
+    let sent = discovery_events(&a).await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["data"]["collections"], json!(["public.scratch"]));
+
+    // Accepting a proposal (a PUT that maps the table) takes it off the
+    // status at once, before any probe.
+    let mut body = sync_body("s");
+    body["streams"] = json!([
+        {"collection": "public.items", "index": "items"},
+        {"collection": "public.invoices", "index": "invoices"},
+    ]);
+    let (status, answer) = call(
+        &a.router,
+        "PUT",
+        &format!("/syncs/{id}"),
+        &lab(TEAM),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(discovered(&a, &id, &lab(TEAM)).await, ["public.scratch"]);
+    streaming_as(&a, &id, &lab(TEAM)).await;
+    sync_discovery::probe(&manager, &cancel).await;
+    assert!(discovery_events(&a).await.is_empty());
+    assert_eq!(discovered(&a, &id, &lab(TEAM)).await, ["public.scratch"]);
+
+    // A paused sync's origin is not listed.
+    let (status, _) = call(
+        &a.router,
+        "POST",
+        &format!("/syncs/{id}/pause"),
+        &lab(TEAM),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "{status}");
+    a.probe.discovered_for.lock().unwrap().clear();
+    origin(&[
+        listed("public.invoices", &["id"]),
+        listed("public.scratch", &["id"]),
+        listed("public.later", &["id"]),
+    ]);
+    assert_eq!(sync_discovery::probe(&manager, &cancel).await, 1);
+    assert_eq!(
+        *a.probe.discovered_for.lock().unwrap(),
+        std::slice::from_ref(&global)
+    );
+    assert!(discovery_events(&a).await.is_empty());
+
+    // Deleted: its discovery goes with it, and it is not listed any more.
+    let (status, _) = call(
+        &a.router,
+        "DELETE",
+        &format!("/syncs/{id}"),
+        &lab(TEAM),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(a.store.discovery(&id).await.unwrap().is_none());
+    assert_eq!(sync_discovery::probe(&manager, &cancel).await, 1);
+}
+
+/// A sync pointed at another origin forgets what it saw: the tables of the
+/// new origin all exist already and none is proposed. An event that cannot
+/// be enqueued is sent by a later probe.
+#[tokio::test]
+async fn another_origin_starts_the_discovery_over_and_a_full_outbox_delays_the_event() {
+    use crate::sync_discovery;
+    const TEAM: &str = "0190c5a0-0000-7000-8000-00000000000e";
+    let a = app_limits(
+        locked(),
+        Limits {
+            outbox_max_pending: 1,
+            ..Limits::default()
+        },
+        Duration::from_millis(200),
+    );
+    let manager = Arc::clone(&a.state.manager);
+    let cancel = CancellationToken::new();
+    let id = create(&a, &lab(TEAM), "s").await;
+    streaming_as(&a, &id, &lab(TEAM)).await;
+    sync_discovery::probe(&manager, &cancel).await;
+
+    // The outbox is full when the table is found: proposed on the status,
+    // the event waits for the next probe.
+    *a.probe.collections.lock().unwrap() = Some(vec![
+        listed("public.items", &["id"]),
+        listed("public.invoices", &["id"]),
+    ]);
+    a.store.enqueue_event(Some(TEAM), &json!({})).await.unwrap();
+    sync_discovery::probe(&manager, &cancel).await;
+    assert_eq!(discovered(&a, &id, &lab(TEAM)).await, ["public.invoices"]);
+    assert!(!a.store.discovery(&id).await.unwrap().unwrap().discovered[0].announced);
+    let lease = a
+        .store
+        .lease_events(100, Duration::from_secs(60))
+        .await
+        .unwrap();
+    a.store
+        .mark_events_sent(
+            lease.token,
+            &lease.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+    sync_discovery::probe(&manager, &cancel).await;
+    let sent = discovery_events(&a).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["data"]["collections"], json!(["public.invoices"]));
+    assert!(a.store.discovery(&id).await.unwrap().unwrap().discovered[0].announced);
+
+    // Another origin: nothing it holds is new.
+    let mut body = sync_body("s");
+    body["source"]["config"]["url"] = json!(format!("postgres://app:{SECRET_MARK}@other:5432/app"));
+    let (status, answer) = call(
+        &a.router,
+        "PUT",
+        &format!("/syncs/{id}"),
+        &lab(TEAM),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(a.store.discovery(&id).await.unwrap().is_none());
+    assert!(discovered(&a, &id, &lab(TEAM)).await.is_empty());
+    streaming_as(&a, &id, &lab(TEAM)).await;
+    *a.probe.collections.lock().unwrap() = Some(vec![
+        listed("public.items", &["id"]),
+        listed("public.elsewhere", &["id"]),
+    ]);
+    sync_discovery::probe(&manager, &cancel).await;
+    sync_discovery::probe(&manager, &cancel).await;
+    assert!(discovered(&a, &id, &lab(TEAM)).await.is_empty());
+    let all = discovery_events(&a).await;
+    assert!(all.is_empty(), "{all:?}");
 }

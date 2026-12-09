@@ -269,6 +269,45 @@ impl SyncEvents {
         }
     }
 
+    /// Enqueue an event about a tracked sync right away, built from its
+    /// tenant and label: no settle window, no queue in memory. `false`
+    /// when nothing reached the outbox (no Lab, a sync that is not a
+    /// tenant's, a full or failing outbox): the caller keeps what it wanted
+    /// to tell and tries again later.
+    pub async fn enqueue_now(
+        &self,
+        sync_id: &str,
+        build: impl FnOnce(&str, &str) -> Value,
+    ) -> bool {
+        let Some(outbox) = &self.outbox else {
+            return false;
+        };
+        let (tenant, payload) = {
+            let inner = self.lock();
+            let Some(t) = inner.syncs.get(sync_id) else {
+                return false;
+            };
+            (t.tenant.clone(), build(&t.tenant, &t.label))
+        };
+        if self.backlog_cap > 0
+            && !matches!(outbox.count_unsent().await, Ok(n) if n < self.backlog_cap)
+        {
+            self.warn(format_args!(
+                "the Lab events outbox is full or cannot be read: a sync's event waits"
+            ));
+            return false;
+        }
+        match outbox.enqueue_event(Some(&tenant), &payload).await {
+            Ok(_) => true,
+            Err(e) => {
+                self.warn(format_args!(
+                    "cannot enqueue a sync's event ({e}); retrying"
+                ));
+                false
+            }
+        }
+    }
+
     /// Stop tracking a sync without reporting anything (a creation rolled
     /// back).
     pub fn forget(&self, sync_id: &str) {
@@ -959,6 +998,52 @@ pub(crate) mod tests {
         off.register(&spec("s1", Some(TENANT)));
         off.observe_health("s1", Cause::WalRetained, wal(2 * GIB, None), None);
         assert_eq!(off.flush(true).await, 0);
+    }
+
+    // ---------------------------------------- sync.collections_discovered
+
+    #[test]
+    fn every_discovery_event_matches_the_contract() {
+        use crate::sync_discovery::{self as discovery, MAX_EVENT_COLLECTIONS, MAX_NAME_BYTES};
+        let id = uuid::Uuid::now_v7();
+        let long = format!("public.{}", "é".repeat((MAX_NAME_BYTES - 7) / 2));
+        let many: Vec<String> = (0..MAX_EVENT_COLLECTIONS * 3)
+            .map(|i| format!("public.t{i}"))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        for kind in [SourceKind::Postgres, SourceKind::Supabase] {
+            for names in [&["public.invoices"][..], &[long.as_str()][..], &many[..]] {
+                let e = discovery::event("s1", TENANT, "postgres → p", kind, names, Utc::now());
+                assert_valid(&e, id);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_event_enqueued_now_skips_the_window_and_says_when_it_could_not() {
+        let (store, events) = setup(Duration::from_secs(3600));
+        let build = |tenant: &str, label: &str| json!({"tenant": tenant, "label": label});
+        assert!(events.enqueue_now("s1", build).await);
+        let lease = store
+            .lease_events(10, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(lease.events.len(), 1);
+        assert_eq!(
+            lease.events[0].payload,
+            json!({"tenant": TENANT, "label": "postgres → products"})
+        );
+        // Not a tenant's sync, an unknown one, no Lab: nothing, and no call.
+        events.register(&spec("g", None));
+        assert!(!events.enqueue_now("g", |_, _| unreachable!()).await);
+        assert!(!events.enqueue_now("nope", |_, _| unreachable!()).await);
+        let off = SyncEvents::disabled();
+        off.register(&spec("s1", Some(TENANT)));
+        assert!(!off.enqueue_now("s1", |_, _| unreachable!()).await);
+        // A full outbox: not enqueued, for the caller to retry.
+        let full = SyncEvents::new(store.clone() as Arc<dyn LabOutbox>).with_backlog_cap(1);
+        full.register(&spec("s1", Some(TENANT)));
+        assert!(!full.enqueue_now("s1", build).await);
     }
 
     #[test]

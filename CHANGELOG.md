@@ -133,6 +133,22 @@ All notable changes to meili-connect are listed here. The format follows
   sync's slot keeps WAL until the disk fills or the slot is invalidated.
   `ok` comes back only under 80 % of the threshold, and changes settle like
   state changes. See `docs/LAB_INTEGRATION.md`, "Sync health event".
+- A table created at the origin of a running Postgres or Supabase sync is
+  now noticed and proposed. Logical replication carries no DDL, so the
+  server lists each running sync's origin every
+  `SYNC_DISCOVERY_INTERVAL_SECS` (default 600 s, `0` turns it off) on a
+  short-lived connection of its own, behind the host policy, at most 4 at a
+  time and 20 s each. The first listing records what exists and proposes
+  nothing; after that, a table that can be synced (it has a key), is not
+  mapped by the sync and lives in a schema the sync already reads is listed
+  in the new `discovered_collections` of `GET /syncs/{id}/status`, until it
+  is added to the sync or dropped. Standalone included. In Lab mode each
+  one is also reported once to the Lab in a `sync.collections_discovered`
+  event (at most 50 names per event), which the Lab must know first: see
+  `docs/LAB_INTEGRATION.md`, "New collections event". What a sync has seen
+  is kept in the store, so a restart announces nothing twice, and forgotten
+  when the sync is pointed at another origin. Upgrade note: the state store
+  gets a `sync_discovery` table (additive migration, applied at boot).
 - `Source::retention` (core): what a sync keeps on its origin, read on a
   short-lived connection in any phase; Postgres reads its slot's retained
   WAL, `wal_status` and `max_slot_wal_keep_size`.

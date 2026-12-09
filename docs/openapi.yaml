@@ -710,6 +710,27 @@ components:
             where they were once the copy is done. Empty otherwise, and for
             the connectors that copy everything after such an update
             (DynamoDB, Firestore, Kafka).
+        discovered_collections:
+          type: array
+          description: |
+            Collections created at the origin since the sync first listed
+            it, that the sync could read (they have a key) and does not
+            map: proposals to add to the sync (a `PUT` with one more
+            stream). Oldest first, at most 100 (the newest). The origin of
+            a running Postgres or Supabase sync is listed every
+            `SYNC_DISCOVERY_INTERVAL_SECS`; the first listing records what
+            exists and proposes nothing. A Postgres table is proposed only
+            in a schema the sync already reads, and once it has a primary
+            key (or a replica identity). A proposal leaves the list when
+            the collection is mapped or dropped. In Lab mode each one is
+            also reported once in a `sync.collections_discovered` event.
+            Empty for the other connectors.
+          items:
+            type: object
+            required: [name, discovered_at]
+            properties:
+              name: { type: string, description: "As a stream's `collection` names it (`schema.table`)." }
+              discovered_at: { type: string, format: date-time }
         updated_at: { type: [string, "null"], format: date-time }
         running: { type: boolean, description: "A supervision loop is alive (running or waiting to retry)." }
         consecutive_failures: { type: integer }

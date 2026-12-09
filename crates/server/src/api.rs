@@ -562,6 +562,7 @@ async fn status_json(state: &AppState, scope: &Scope, id: &str) -> ApiResult<Val
     let (mut written, mut deleted, mut rejected, mut dropped) = (0u64, 0u64, 0u64, 0u64);
     let mut units = meili_connect_core::Usage::default();
     let dead_letters = state.repo().count_dead_letters(scope.tenant(), id).await?;
+    let discovery = state.repo().discovery(id).await?;
     let lag = live.as_ref().and_then(|s| s.lag);
     let lag_warning = state
         .lag_guard
@@ -590,6 +591,9 @@ async fn status_json(state: &AppState, scope: &Scope, id: &str) -> ApiResult<Val
         // Streams added or changed by an update, waiting for their copy or
         // being copied: the others keep their position.
         "backfilling_collections": saved.as_ref().map(|s| s.backfill.clone()).unwrap_or_default(),
+        // Collections created at the origin since the sync first looked,
+        // that it could sync and does not (`crate::sync_discovery`).
+        "discovered_collections": crate::sync_discovery::status_json(discovery.as_ref()),
         "updated_at": saved.as_ref().map(|s| s.updated_at),
         "running": live.as_ref().is_some_and(|s| s.running),
         "consecutive_failures": live.as_ref().map_or(0, |s| s.consecutive_failures),
