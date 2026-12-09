@@ -313,9 +313,15 @@ paths:
         database, TLS, slot or publication name, `manage_publication`) is a
         fresh sync: the old
         origin is torn down first with the old spec, and when that fails
-        nothing changes (`502 teardown_failed`) unless `?force=true`. Other
-        streams or another Meilisearch URL clear the checkpoint, so
-        everything is snapshotted again. Any other change restarts the sync.
+        nothing changes (`502 teardown_failed`) unless `?force=true`. Another
+        Meilisearch URL clears the checkpoint, so everything is snapshotted
+        again. Other streams copy only what changed: a collection added to
+        the sync, or whose mapping changed (index, primary key, fields,
+        renames, vector), is read again in full while the sync keeps its
+        position for the others (`backfilling_collections` in the status);
+        a collection taken out is not copied. DynamoDB, Firestore and Kafka
+        sources, and a sync that has not finished its first copy, snapshot
+        everything again instead. Any other change restarts the sync.
         A paused sync stays paused. Send
         `"<redacted>"` for a secret to keep the stored value. `id`, `tenant`,
         `created_at` and `updated_at` may be sent (a `GET` body works as is)
@@ -693,6 +699,17 @@ components:
             reconnect, a resync), so a table dropped while it streams shows
             at its next open. Empty for the other connectors, which still
             stop on a missing collection.
+        backfilling_collections:
+          type: array
+          items: { type: string }
+          description: |
+            Collections an update (`PUT`) added to the sync or whose mapping
+            it changed, waiting for their copy or being copied (`phase` is
+            then `snapshotting`). Only they are read again; the sync keeps
+            its position, so the other collections resume streaming from
+            where they were once the copy is done. Empty otherwise, and for
+            the connectors that copy everything after such an update
+            (DynamoDB, Firestore, Kafka).
         updated_at: { type: [string, "null"], format: date-time }
         running: { type: boolean, description: "A supervision loop is alive (running or waiting to retry)." }
         consecutive_failures: { type: integer }

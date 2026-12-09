@@ -198,6 +198,8 @@ pub struct CollectionInfo {
 ///    `capabilities().snapshot`. Emits every existing row of every mapped
 ///    collection as `Op::Upsert`, no `Checkpoint` events, then returns.
 ///    A snapshot interrupted for any reason is restarted from scratch.
+///    Also after `Opened::Resumed` when `backfill` answered `true`: then
+///    it emits the rows of the collections to copy again, and no other.
 /// 3. `stream(...)`: emits changes and checkpoints from the open position
 ///    until cancelled. Returns `Ok(())` only on cancellation or a closed
 ///    channel; anything else is an error.
@@ -242,6 +244,29 @@ pub trait Source: Send {
     /// `open`, as before.
     fn dropped(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Asks the source to copy `collections` again without giving up its
+    /// position: streams added to the sync, or whose mapping changed. Called
+    /// before an `open` that carries a resume checkpoint. A source that
+    /// answers `true` promises:
+    ///
+    /// - `open(Some(resume))` makes these collections streamable instead of
+    ///   refusing the resume because of them (Postgres adds them to the
+    ///   publication it manages);
+    /// - after `Opened::Resumed`, `snapshot` emits every existing row of
+    ///   these collections and of no other, read after that open;
+    /// - `stream` then delivers, for every mapped collection, the changes
+    ///   made since the resume position, or for these collections at least
+    ///   those made since the snapshot started reading.
+    ///
+    /// The stream position is older than the snapshot, so changes the
+    /// snapshot already holds are applied again, in order: every document
+    /// ends at its latest state. Only a source whose checkpoint is one
+    /// position for the whole origin can promise this. The default answers
+    /// `false`: the engine drops the checkpoint and copies everything.
+    fn backfill(&mut self, _collections: &[String]) -> bool {
+        false
     }
 
     /// See the lifecycle above. Returns `SourceError::PositionLost` when

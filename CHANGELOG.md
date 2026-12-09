@@ -215,6 +215,22 @@ All notable changes to meili-connect are listed here. The format follows
 
 ### Changed
 
+- Adding a table to a sync, or changing how one is mapped (index, primary
+  key, fields, renames, vector), now copies that table alone. A `PUT` that
+  changed the streams used to clear the checkpoint and copy every table
+  again, billed as a snapshot of the whole sync. Now the new and the
+  changed tables are read in full (into a shadow index swapped in at the
+  end where the live one holds documents) while the sync keeps its
+  position: the other tables are not read again and resume streaming once
+  the copy is done. `GET /syncs/{id}/status` lists what is waiting or being
+  copied in the new `backfilling_collections`. A table taken out of a sync
+  no longer triggers any copy. For Postgres, Supabase, MySQL, PlanetScale
+  and MongoDB; DynamoDB, Firestore and Kafka still copy everything, and so
+  does a sync that has not finished its first copy. On Postgres the new
+  table is added to the publication the sync manages; with
+  `manage_publication: false` the sync is held (`source_config`) until the
+  table is in the publication. Upgrade note: the state store gets a
+  `backfill` column (additive migration, applied at boot).
 - A Postgres or Supabase table dropped after its sync started no longer
   stops the sync. It used to: at the next reconnect the publication no longer
   covered it, so the sync started a full resync of every table, then held
@@ -258,6 +274,11 @@ All notable changes to meili-connect are listed here. The format follows
 
 ### Fixed
 
+- A Postgres or Supabase table dropped after its sync started was never
+  listed in `dropped_collections`: the wrapper every running source goes
+  through (host policy, error scrubbing) did not pass the source's answer
+  on. The sync kept streaming the other tables, but nothing flagged the
+  dropped one, and a resync could replace its index with an empty one.
 - A first sync interrupted while it copied into an index whose embedder has
   an API key no longer stays held. On restart the engine found the index
   half filled, took it for somebody else's data and rebuilt it in a shadow

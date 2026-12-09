@@ -71,6 +71,15 @@ pub struct SyncState {
     /// before this field existed.
     #[serde(default)]
     pub dropped: Vec<String>,
+    /// The mapped collections to copy again while the checkpoint is kept:
+    /// a stream added to the sync, or one whose mapping changed (`PUT`).
+    /// The next run copies these alone ([`crate::Source::backfill`]), into
+    /// a shadow index where the live one holds data, then streams every
+    /// collection from the checkpoint. Kept until that copy has completed,
+    /// so an interrupted one starts again. Empty for a state saved before
+    /// this field existed.
+    #[serde(default)]
+    pub backfill: Vec<String>,
     pub updated_at: DateTime<Utc>,
 }
 

@@ -283,6 +283,14 @@ impl Source for GuardedSource {
         r.map_err(|e| self.surface(e))
     }
 
+    fn dropped(&self) -> Vec<String> {
+        self.inner.dropped()
+    }
+
+    fn backfill(&mut self, collections: &[String]) -> bool {
+        self.inner.backfill(collections)
+    }
+
     async fn open(&mut self, resume: Option<Checkpoint>) -> Result<Opened, SourceError> {
         self.ensure_vetted().await?;
         let r = self.inner.open(resume).await;

@@ -39,8 +39,10 @@ and never on each other. Only `server` sees everything.
 
 ```
 load SyncState
+backfill(state.backfill)  when a PUT added or changed streams
 open(resume = state.checkpoint)
-  Resumed            -> stream
+  Resumed            -> copy state.backfill alone (snapshot, into live or
+                        shadow indexes), then stream
   Fresh{start}       -> snapshot (if capable) into live or shadow indexes
                         save checkpoint = start, phase = Streaming -> stream
   Err(PositionLost)  -> resync: shadow indexes, open(None), snapshot, swap
@@ -69,6 +71,20 @@ Rules the engine enforces:
   resync builds no shadow for it and never empties it). A sync that never
   completed a first copy (no checkpoint) has nothing to keep: a missing
   collection there is a mistake in the spec, a `Config` error.
+- Streams a `PUT` added or changed are in `SyncState::backfill`, with the
+  checkpoint kept. The next run asks the source to copy them alone
+  (`Source::backfill`, before `open`): after `Opened::Resumed` the source's
+  `snapshot` sends the rows of those collections only, which go through the
+  same targets as a first copy (a shadow where the live index holds
+  documents, in place and recorded in `filling` where it is empty), then
+  every collection streams from the checkpoint. That position is older than
+  the copy, so the stream replays changes the copy already holds: each
+  document ends at its latest state, and may show an older one for a moment
+  while the replay catches up. The copy is metered as `documents_snapshot`,
+  never marked `resyncing`, and `backfill` is cleared by the save that ends
+  it: an interrupted one starts again. A source that answers `false` (the
+  default) cannot keep its position: the engine clears the checkpoint and
+  copies everything, as a first sync.
 - Errors map to phases by variant only: `Transient` → retry with jittered
   exponential backoff (cap 60 s); `Paused` → `SourcePaused`, retry every
   60 s; `Config` → `Held`; `Fatal` → `Failed`; `PositionLost` → resync.
@@ -174,6 +190,25 @@ an invalidated slot maps to `PositionLost`, and the `supabase_realtime`
 publication is never reused. With `manage_publication: false` the publication
 belongs to someone else (the Lab, for Supabase OAuth): the connector only
 verifies it covers the mapped tables and never changes or drops it.
+
+`Source::backfill` is answered `true` by the sources whose checkpoint is
+one position for the whole origin: Postgres and Supabase (LSN), MySQL
+(GTID set or file and offset), PlanetScale (a GTID per shard of the
+keyspace) and MongoDB (resume token). A resumed stream there carries every
+mapped collection from the saved position, so a collection can be read
+again on the side. Postgres first adds a new table to the publication it
+manages (a publication managed elsewhere, `manage_publication: false`, is
+never changed: `Config`, "add them to it"), then reads the tables in a
+`REPEATABLE READ` transaction of its own, since the slot's exported
+snapshot only exists at its creation. Rows written before the table was
+published come from that read, rows written after from the stream. A
+transaction that wrote to the table before and is still open would be in
+neither (pgoutput decodes its changes as not published, and a read started
+before its commit does not see them), so the read first waits for every
+write transaction open on the server to end, as the creation of a slot
+does; a long transaction delays the copy, it never blocks a writer.
+DynamoDB (a position per shard of each table), Firestore (the checkpoint
+names its collections) and Kafka (no snapshot) keep the default.
 
 A mapped table that no longer exists when the Postgres source opens
 (dropped since the sync started: Postgres takes it out of every publication
@@ -380,11 +415,18 @@ lock is bounded by `SHUTDOWN_GRACE_SECS`.
 
 `PUT` diffs the old and the new spec inside the lock: a new origin is torn
 down with the old spec first (nothing changes when that fails, unless
-`force`), then the checkpoint is cleared; new streams or another Meilisearch
-URL clear the checkpoint (full snapshot, into shadow indexes where the live
-ones hold data, in place for the indexes an interrupted first copy was
-filling: `SyncState::filling` is kept for those still mapped on the same
-Meilisearch); anything else restarts. A paused sync stays paused.
+`force`), then the checkpoint is cleared; another Meilisearch URL clears the
+checkpoint (full snapshot, into shadow indexes where the live ones hold
+data, in place for the indexes an interrupted first copy was filling:
+`SyncState::filling` is kept for those still mapped on the same
+Meilisearch); other streams keep the checkpoint and name the new and the
+changed ones in `SyncState::backfill` (`SpecChange::Streams`: a mapping not
+found as it is in the old spec), added to what was still waiting, and a
+stream taken out or reordered only restarts. A sync that has no checkpoint
+yet, is in the middle of a resync, or whose source answers `false` to
+`Source::backfill` (asked on a source built for the question, never
+connected) is reset as for another Meilisearch URL: everything is copied.
+Anything else restarts. A paused sync stays paused.
 
 Bounds: `MAX_SYNCS_PER_TENANT`, probe slots (global and per tenant), a
 request timeout, dead letters per sync (enforced by the store, overflow

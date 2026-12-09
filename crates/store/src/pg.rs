@@ -226,7 +226,7 @@ impl StateStore for PgStore {
     async fn load(&self, sync_id: &str) -> Result<Option<SyncState>, StoreError> {
         let row = sqlx::query(
             "SELECT sync_id, phase, checkpoint, message, resyncing, resync_reason, filling, dropped,
-                    updated_at
+                    backfill, updated_at
              FROM sync_state WHERE sync_id = $1",
         )
         .bind(sync_id)
@@ -247,6 +247,7 @@ impl StateStore for PgStore {
             resync_reason: parse_reason(reason.as_deref()),
             filling: row.try_get("filling").map_err(store_err)?,
             dropped: row.try_get("dropped").map_err(store_err)?,
+            backfill: row.try_get("backfill").map_err(store_err)?,
             updated_at: row.try_get("updated_at").map_err(store_err)?,
         }))
     }
@@ -256,8 +257,8 @@ impl StateStore for PgStore {
         sqlx::query(
             "INSERT INTO sync_state
                 (sync_id, phase, checkpoint, message, resyncing, resync_reason, filling, dropped,
-                 updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                 backfill, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              ON CONFLICT (sync_id) DO UPDATE SET
                 phase = EXCLUDED.phase,
                 checkpoint = EXCLUDED.checkpoint,
@@ -266,6 +267,7 @@ impl StateStore for PgStore {
                 resync_reason = EXCLUDED.resync_reason,
                 filling = EXCLUDED.filling,
                 dropped = EXCLUDED.dropped,
+                backfill = EXCLUDED.backfill,
                 updated_at = EXCLUDED.updated_at",
         )
         .bind(&state.sync_id)
@@ -276,6 +278,7 @@ impl StateStore for PgStore {
         .bind(state.resync_reason.map(reason_str))
         .bind(&state.filling)
         .bind(&state.dropped)
+        .bind(&state.backfill)
         .bind(state.updated_at)
         .execute(&self.pool)
         .await

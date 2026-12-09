@@ -26,6 +26,9 @@ pub struct PlanetScaleSource {
     schemas: HashMap<String, TableSchema>,
     position: Option<Position>,
     lag: Option<LagReporter>,
+    /// The mapped tables `snapshot` reads after a resume
+    /// (`Source::backfill`); every one otherwise.
+    backfill: Option<Vec<String>>,
 }
 
 impl std::fmt::Debug for PlanetScaleSource {
@@ -45,6 +48,7 @@ impl PlanetScaleSource {
             schemas: HashMap::new(),
             position: None,
             lag: None,
+            backfill: None,
         }
     }
 
@@ -322,6 +326,23 @@ impl Source for PlanetScaleSource {
             .collect())
     }
 
+    fn backfill(&mut self, collections: &[String]) -> bool {
+        // One position per shard for the whole keyspace: the tables are
+        // read again while the stream resumes where it was.
+        let prefix = format!("{}.", self.config.database);
+        let tables: Option<Vec<String>> = collections
+            .iter()
+            .map(|c| c.strip_prefix(&prefix).map(str::to_owned))
+            .collect();
+        match tables {
+            Some(tables) if tables.iter().all(|t| self.tables.contains(t)) => {
+                self.backfill = Some(tables);
+                true
+            }
+            _ => false,
+        }
+    }
+
     async fn open(&mut self, resume: Option<Checkpoint>) -> Result<Opened, SourceError> {
         self.position = None;
         if self.tables.is_empty() {
@@ -364,6 +385,13 @@ impl Source for PlanetScaleSource {
         let mut tables: Vec<&TableSchema> = self.schemas.values().collect();
         tables.sort_by(|a, b| a.table.cmp(&b.table));
         for t in tables {
+            if self
+                .backfill
+                .as_ref()
+                .is_some_and(|only| !only.contains(&t.table))
+            {
+                continue;
+            }
             if !self.snapshot_table(&mut conn, t, &events, &cancel).await? {
                 return Ok(());
             }

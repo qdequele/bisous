@@ -1983,3 +1983,179 @@ async fn a_dropped_table_is_reported_and_the_others_keep_streaming() {
     .await
     .unwrap();
 }
+
+/// A table added to a sync that already streams (`Source::backfill`): the
+/// resume keeps the slot and its position, adds the table to the managed
+/// publication, and the snapshot reads that table alone. The stream then
+/// carries both tables, the new one from before the copy read anything.
+/// Without the request, a resume the publication does not cover is still
+/// a lost position, and a publication managed elsewhere is never changed.
+#[tokio::test]
+async fn an_added_table_is_copied_alone_and_the_slot_keeps_its_position() {
+    let Some(url) = url() else { return };
+    let db = admin(&url).await;
+    let first = unique("first");
+    let added = unique("added");
+    create_items(&db, &first).await;
+    create_items(&db, &added).await;
+    db.batch_execute(&format!(
+        "INSERT INTO {first} VALUES (1, 1, 'a');
+         INSERT INTO {added} VALUES (1, 1, 'a'), (2, 2, 'b')"
+    ))
+    .await
+    .unwrap();
+    let c_first = format!("public.{first}");
+    let c_added = format!("public.{added}");
+    let sync_id = unique("add");
+
+    // The sync starts with one table.
+    let mut src = source(&url, &sync_id, &[c_first.as_str()]);
+    let Opened::Fresh { start } = src.open(None).await.unwrap() else {
+        panic!("fresh")
+    };
+    let (tx, mut rx) = mpsc::channel(64);
+    src.snapshot(tx, CancellationToken::new()).await.unwrap();
+    let mut model = Model::default();
+    while let Ok(ev) = rx.try_recv() {
+        model.apply(ev);
+    }
+    assert_eq!(model.table(&c_first).len(), 1);
+    let s = start_stream(src);
+    s.ack.send(Some(start.clone())).unwrap();
+    drop(s.stop().await);
+    // Written before the table is published: only the copy can bring it.
+    db.batch_execute(&format!("INSERT INTO {added} VALUES (3, 3, 'c')"))
+        .await
+        .unwrap();
+
+    // Both tables mapped, nothing asked: the position is lost, as before.
+    let both = [c_first.as_str(), c_added.as_str()];
+    let mut plain = source(&url, &sync_id, &both);
+    let err = plain.open(Some(start.clone())).await.unwrap_err();
+    assert!(matches!(err, SourceError::PositionLost(_)), "{err:?}");
+    drop(plain);
+
+    // A transaction that writes to the new table before it is published
+    // and commits after: the stream will not carry it, so the copy must.
+    let writer = admin(&url).await;
+    writer
+        .batch_execute(&format!("BEGIN; INSERT INTO {added} VALUES (4, 4, 'd')"))
+        .await
+        .unwrap();
+
+    // Asked to copy the new table: resumed, published, copied alone.
+    let mut src = source(&url, &sync_id, &both);
+    assert!(src.backfill(std::slice::from_ref(&c_added)));
+    assert_eq!(
+        src.open(Some(start.clone())).await.unwrap(),
+        Opened::Resumed
+    );
+    let (tx, mut rx) = mpsc::channel(64);
+    let copy = tokio::spawn(async move {
+        let r = src.snapshot(tx, CancellationToken::new()).await;
+        (src, r)
+    });
+    // The copy waits for the open transaction instead of reading past it.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!copy.is_finished(), "the copy did not wait");
+    assert!(rx.try_recv().is_err(), "nothing is read meanwhile");
+    writer.batch_execute("COMMIT").await.unwrap();
+    let (src, copied) = tokio::time::timeout(Duration::from_secs(20), copy)
+        .await
+        .expect("the copy ends once the transaction has")
+        .unwrap();
+    copied.unwrap();
+    let mut model = Model::default();
+    while let Ok(ev) = rx.try_recv() {
+        model.apply(ev);
+    }
+    assert!(
+        model.table(&c_first).is_empty(),
+        "not read again: {model:?}"
+    );
+    assert_eq!(model.table(&c_added), rows(&db, &added).await);
+    assert_eq!(model.table(&c_added).len(), 4);
+
+    // The stream carries both tables from the kept position.
+    let mut s = start_stream(src);
+    db.batch_execute(&format!(
+        "INSERT INTO {first} VALUES (2, 2, 'b');
+         UPDATE {added} SET n = 30 WHERE id = 3;
+         DELETE FROM {added} WHERE id = 1"
+    ))
+    .await
+    .unwrap();
+    assert!(
+        pump_until(&mut s.rx, &mut model, Duration::from_secs(10), |m| {
+            m.table(&c_first).contains_key("2") && !m.table(&c_added).contains_key("1")
+        })
+        .await,
+        "{model:?}"
+    );
+    assert_eq!(model.table(&c_added), rows(&db, &added).await);
+    let mut src = s.stop().await;
+
+    // A copy interrupted before it ended is asked again: the publication
+    // already covers the table, and it is read again all the same.
+    let mut again = source(&url, &sync_id, &both);
+    assert!(again.backfill(std::slice::from_ref(&c_added)));
+    assert_eq!(
+        again.open(Some(start.clone())).await.unwrap(),
+        Opened::Resumed
+    );
+    let (tx, mut rx) = mpsc::channel(64);
+    again.snapshot(tx, CancellationToken::new()).await.unwrap();
+    let mut model = Model::default();
+    while let Ok(ev) = rx.try_recv() {
+        model.apply(ev);
+    }
+    assert_eq!(model.table(&c_added), rows(&db, &added).await);
+    assert!(model.table(&c_first).is_empty());
+    drop(again);
+    src.teardown().await.unwrap();
+
+    // A publication managed elsewhere is never changed: the sync is told
+    // to add the table to it.
+    let publication = unique("add_pub");
+    db.batch_execute(&format!(
+        "CREATE PUBLICATION {publication} FOR TABLE {first}"
+    ))
+    .await
+    .unwrap();
+    let external = json!({ "publication_name": publication, "manage_publication": false });
+    let other_sync = unique("add");
+    let mut src = source_with(&url, &other_sync, &[c_first.as_str()], external.clone());
+    let Opened::Fresh { start } = src.open(None).await.unwrap() else {
+        panic!("fresh")
+    };
+    let (tx, _rx) = mpsc::channel(64);
+    src.snapshot(tx, CancellationToken::new()).await.unwrap();
+    let s = start_stream(src);
+    s.ack.send(Some(start.clone())).unwrap();
+    drop(s.stop().await);
+    let mut src = source_with(&url, &other_sync, &both, external.clone());
+    assert!(src.backfill(std::slice::from_ref(&c_added)));
+    let err = src.open(Some(start)).await.unwrap_err();
+    assert!(
+        matches!(&err, SourceError::Config(m) if m.contains(&added) && m.contains("add them to it")),
+        "{err:?}"
+    );
+    let covered: i64 = db
+        .query_one(
+            "SELECT count(*) FROM pg_publication_tables WHERE pubname = $1",
+            &[&publication],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(covered, 1, "left as it was");
+    source_with(&url, &other_sync, &[c_first.as_str()], external)
+        .teardown()
+        .await
+        .unwrap();
+    db.batch_execute(&format!(
+        "DROP PUBLICATION {publication}; DROP TABLE {first}; DROP TABLE {added}"
+    ))
+    .await
+    .unwrap();
+}

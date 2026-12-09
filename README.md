@@ -168,11 +168,24 @@ Two things to know:
   (slot, publication…); if that fails nothing changes (`502
   teardown_failed`, or `?force=true` to go on and clean up by hand). Then the
   sync starts fresh: full snapshot.
-- **Other streams** (index, primary key, fields, renames, vector, a new
-  collection) **or another Meilisearch URL**: the checkpoint is cleared and
-  the sync snapshots everything again, into shadow indexes where the live
-  ones hold data, so new mappings are backfilled. An index the sync was
-  still filling for the first time is emptied and filled again in place.
+- **Other streams**: only what changed is copied again. A new collection,
+  or one whose mapping changed (index, primary key, fields, renames,
+  vector), is read in full, into a shadow index swapped in at the end where
+  the live one holds data. The sync keeps its position: the other
+  collections are not read again and resume streaming once the copy is
+  done (the stream waits for it). `GET /syncs/{id}/status` lists what is
+  waiting or being copied in `backfilling_collections`, with `phase:
+  snapshotting`. A collection taken out is not copied anywhere and its
+  index is left as it is. Postgres, Supabase, MySQL, PlanetScale and
+  MongoDB work this way; DynamoDB, Firestore and Kafka, whose position is
+  kept per table or topic, copy every collection again whenever the
+  streams change, as does a sync that has not finished its first copy. On
+  Postgres the copy of an added table starts once the transactions open on
+  the server have ended.
+- **Another Meilisearch URL**: the checkpoint is cleared and the sync
+  snapshots everything again, into shadow indexes where the live ones hold
+  data. An index the sync was still filling for the first time is emptied
+  and filled again in place.
 - **Anything else** (name, guard, secrets, tuning): a plain restart.
 
 A paused sync stays paused. Send

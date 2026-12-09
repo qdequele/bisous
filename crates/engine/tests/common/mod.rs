@@ -77,6 +77,11 @@ pub struct OriginState {
     /// Mapped collections the origin no longer has: `open` reports them
     /// (`Source::dropped`) and the snapshot skips them.
     pub dropped: Vec<String>,
+    /// Whether the source can copy a part of the sync again
+    /// (`Source::backfill`).
+    pub can_backfill: bool,
+    /// The collections of each `Source::backfill` call.
+    pub backfills: Vec<Vec<String>>,
 }
 
 impl Default for OriginState {
@@ -103,6 +108,8 @@ impl Default for OriginState {
             drop_acks: false,
             teardowns: 0,
             dropped: Vec::new(),
+            can_backfill: false,
+            backfills: Vec::new(),
         }
     }
 }
@@ -279,6 +286,7 @@ impl SourceFactory for FakeFactory {
             origin: Arc::clone(&self.0),
             pos: 0,
             lag: None,
+            backfill: None,
         }))
     }
 }
@@ -287,6 +295,8 @@ pub struct FakeSource {
     origin: Arc<Origin>,
     pos: usize,
     lag: Option<LagReporter>,
+    /// What `snapshot` copies after a resume (`Source::backfill`).
+    backfill: Option<Vec<String>>,
 }
 
 struct Active(Arc<Origin>);
@@ -312,6 +322,15 @@ impl Source for FakeSource {
 
     fn dropped(&self) -> Vec<String> {
         self.origin.state().dropped.clone()
+    }
+
+    fn backfill(&mut self, collections: &[String]) -> bool {
+        let mut st = self.origin.state();
+        st.backfills.push(collections.to_vec());
+        if st.can_backfill {
+            self.backfill = Some(collections.to_vec());
+        }
+        st.can_backfill
     }
 
     async fn open(&mut self, resume: Option<Checkpoint>) -> Result<Opened, SourceError> {
@@ -350,6 +369,7 @@ impl Source for FakeSource {
                 .rows
                 .iter()
                 .filter(|((c, _), _)| !st.dropped.contains(c))
+                .filter(|((c, _), _)| self.backfill.as_ref().is_none_or(|only| only.contains(c)))
                 .map(|((c, _), (key, d))| Change {
                     collection: c.clone(),
                     key: key.clone(),

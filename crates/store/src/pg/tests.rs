@@ -97,6 +97,13 @@ async fn state_round_trip() {
     st.dropped.clear();
     store.save(&st).await.unwrap();
     assert_eq!(store.load("s1").await.unwrap(), Some(st.clone()));
+    // And the collections waiting to be copied again.
+    st.backfill = vec!["public.new_table".into()];
+    store.save(&st).await.unwrap();
+    assert_eq!(store.load("s1").await.unwrap(), Some(st.clone()));
+    st.backfill.clear();
+    store.save(&st).await.unwrap();
+    assert_eq!(store.load("s1").await.unwrap(), Some(st.clone()));
     // A row written before the column existed reads as no reason.
     sqlx::query("UPDATE sync_state SET resync_reason = NULL")
         .execute(store.pool())
