@@ -7,6 +7,9 @@ All notable changes to meili-connect are listed here. The format follows
 
 ### Security
 
+- serde_json 1.0.157 (was 1.0.154), for RUSTSEC-2026-0649, RUSTSEC-2026-0650
+  and RUSTSEC-2026-0659 (a `RawValue` that skips JSON validation, a stack
+  overflow on crafted input, and undefined behaviour on `bool` map keys).
 - Host policy (`CONNECT_HOST_POLICY`, `CONNECT_HOST_ALLOWLIST`): `public`
   (default with `LAB_SERVICE_TOKEN`) refuses sources and Meilisearch
   destinations on loopback, private, CGNAT, link-local (cloud metadata), ULA
