@@ -234,6 +234,19 @@ All notable changes to meili-connect are listed here. The format follows
 
 ### Changed
 
+- Lab tenants are Lab projects (Lab contract with projects): the
+  `X-Connect-Tenant-Id` the Lab sends is a project id, every Lab event
+  (`usage.recorded`, `sync.state_changed`, `sync.health_changed`,
+  `sync.collections_discovered`) names it as `project_id` instead of
+  `account_id`, and whether a project's syncs run is asked from
+  `GET /internal/projects/{id}` (held while `!(active && can_spend)`, so a
+  deleted project's syncs stop) instead of `GET /internal/accounts/{id}`.
+  `MAX_SYNCS_PER_TENANT` now counts per project. Needs a Lab that serves
+  the projects contract.
+- A tenant that is not a UUID (standalone use) is never reported to the Lab:
+  its usage and sync events are dropped from the Lab lane instead of being
+  sent and refused forever. Tinybird still gets its usage.
+
 - Adding a table to a sync, or changing how one is mapped (index, primary
   key, fields, renames, vector), now copies that table alone. A `PUT` that
   changed the streams used to clear the checkpoint and copy every table

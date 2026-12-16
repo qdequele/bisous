@@ -32,8 +32,11 @@
 //! more. At most one batch per index per crash (`docs/LAB_INTEGRATION.md`
 //! accepts it).
 //!
-//! Global-scope syncs are never sent to the Lab (the store does not even
-//! accumulate them on its lane); Tinybird gets them with `tenant_id ""`.
+//! Only Lab projects' syncs are sent to the Lab, as `project_id`: global
+//! syncs are not even accumulated on its lane, and a tenant that is not a
+//! Lab project id (a UUID, [`is_lab_project`]) is dropped from it when it
+//! is drained. Tinybird gets every sync, the global ones with
+//! `tenant_id ""`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -45,6 +48,7 @@ use meili_connect_core::{DeadLetter, Progress, StateStore, StoreError, SyncSpec,
 use meili_connect_store::{DrainOutcome, Lane, PendingUsage, RepoError, UsageDrain, UsageLedger};
 use serde_json::{Value, json};
 
+use crate::lab::is_lab_project;
 use crate::limits::LogLimiter;
 use crate::metrics::Metrics;
 use crate::sync_events::SyncEvents;
@@ -81,7 +85,7 @@ pub fn lab_event(p: &PendingUsage, description: &str) -> Value {
     json!({
         "type": "usage.recorded",
         "occurred_at": now_rfc3339(),
-        "account_id": p.tenant,
+        "project_id": p.tenant,
         "api_key_id": null,
         "product": PRODUCT,
         "data": {
@@ -180,11 +184,17 @@ impl UsageEvents {
             .unwrap_or_else(|| format!("{} → {}", p.source_kind, p.sync_name))
     }
 
-    /// The event of `p` on `lane`.
-    pub fn event(&self, lane: Lane, p: &PendingUsage) -> Value {
+    /// The event of `p` on `lane`. `None` on the Lab lane for a tenant that
+    /// is not a Lab project (the Lab would refuse it): that usage is dropped
+    /// from the lane, and still reaches Tinybird.
+    pub fn event(&self, lane: Lane, p: &PendingUsage) -> Option<Value> {
         match lane {
-            Lane::Lab => lab_event(p, &self.description(p)),
-            Lane::Tinybird => tinybird_row(p),
+            Lane::Lab => p
+                .tenant
+                .as_deref()
+                .is_some_and(is_lab_project)
+                .then(|| lab_event(p, &self.description(p))),
+            Lane::Tinybird => Some(tinybird_row(p)),
         }
     }
 
@@ -357,6 +367,9 @@ mod tests {
     };
     use meili_connect_store::{LabOutbox, MemStore, SyncRepository};
 
+    /// A Lab project id (the contract wants a UUID).
+    const PROJECT: &str = "0190c5a0-0000-7000-8000-0000000000aa";
+
     fn spec(id: &str, tenant: Option<&str>) -> SyncSpec {
         SyncSpec {
             id: id.into(),
@@ -400,8 +413,8 @@ mod tests {
         let store = MemStore::new();
         let events = UsageEvents::new(vec![Lane::Lab]);
         store.set_usage_lanes(events.lanes());
-        let s = spec("s1", Some("team-a"));
-        store.create_sync(Some("team-a"), &s).await.unwrap();
+        let s = spec("s1", Some(PROJECT));
+        store.create_sync(Some(PROJECT), &s).await.unwrap();
         events.register(&s);
         store
             .record_progress("s1", &progress(1200, 0, 1_482_113, 60))
@@ -418,7 +431,7 @@ mod tests {
         let e = &lease.events[0].payload;
         assert_eq!(e["type"], "usage.recorded");
         assert_eq!(e["product"], "connect");
-        assert_eq!(e["account_id"], "team-a");
+        assert_eq!(e["project_id"], PROJECT);
         assert!(e["api_key_id"].is_null());
         assert!(e["occurred_at"].as_str().unwrap().ends_with('Z'));
         assert_eq!(
@@ -442,11 +455,11 @@ mod tests {
         assert_eq!(
             keys,
             [
-                "account_id",
                 "api_key_id",
                 "data",
                 "occurred_at",
                 "product",
+                "project_id",
                 "type"
             ]
         );
@@ -482,12 +495,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tenant_that_is_not_a_lab_project_never_reaches_the_lab() {
+        let store = MemStore::new();
+        let events = UsageEvents::new(vec![Lane::Lab, Lane::Tinybird]);
+        store.set_usage_lanes(events.lanes());
+        let s = spec("s1", Some("team-a"));
+        store.create_sync(Some("team-a"), &s).await.unwrap();
+        events.register(&s);
+        store
+            .record_progress("s1", &progress(5, 0, 50, 0))
+            .await
+            .unwrap();
+        assert_eq!(
+            events.flush(&store, &[]).await.unwrap(),
+            1,
+            "Tinybird's only"
+        );
+        assert_eq!(
+            store.count_unsent().await.unwrap(),
+            0,
+            "nothing for the Lab"
+        );
+        assert!(
+            store.pending_usage(Lane::Lab).await.unwrap().is_empty(),
+            "dropped, not kept pending forever"
+        );
+        let tb = store.outbox(Lane::Tinybird);
+        let lease = tb.lease_events(10, Duration::from_secs(30)).await.unwrap();
+        assert_eq!(lease.events[0].payload["tenant_id"], "team-a");
+    }
+
+    #[tokio::test]
     async fn a_deleted_sync_is_flushed_then_described_from_the_store() {
         let store = MemStore::new();
         let events = UsageEvents::new(vec![Lane::Lab]);
         store.set_usage_lanes(events.lanes());
-        let s = spec("s1", Some("t"));
-        store.create_sync(Some("t"), &s).await.unwrap();
+        let s = spec("s1", Some(PROJECT));
+        store.create_sync(Some(PROJECT), &s).await.unwrap();
         events.register(&s);
         store
             .record_progress("s1", &progress(2, 0, 0, 0))
@@ -495,7 +539,7 @@ mod tests {
             .unwrap();
         events.flush_sync(&store, "s1").await;
         events.forget("s1");
-        store.delete_sync(Some("t"), "s1").await.unwrap();
+        store.delete_sync(Some(PROJECT), "s1").await.unwrap();
         let lease = store
             .lease_events(10, Duration::from_secs(30))
             .await
@@ -508,7 +552,7 @@ mod tests {
         // Unknown to the registry: described from what the store kept.
         let p = PendingUsage {
             sync_id: "gone".into(),
-            tenant: Some("t".into()),
+            tenant: Some(PROJECT.into()),
             source_kind: "mongodb".into(),
             sync_name: "orders".into(),
             usage: Usage::default(),
@@ -521,10 +565,13 @@ mod tests {
         let store = MemStore::new();
         let events = UsageEvents::new(vec![Lane::Lab, Lane::Tinybird]).with_backlog_cap(1);
         store.set_usage_lanes(events.lanes());
-        let s = spec("s1", Some("t"));
-        store.create_sync(Some("t"), &s).await.unwrap();
+        let s = spec("s1", Some(PROJECT));
+        store.create_sync(Some(PROJECT), &s).await.unwrap();
         // The Lab is down: its lane is full.
-        store.enqueue_event(Some("t"), &json!({})).await.unwrap();
+        store
+            .enqueue_event(Some(PROJECT), &json!({}))
+            .await
+            .unwrap();
         store
             .record_progress("s1", &progress(5, 0, 0, 0))
             .await
@@ -546,10 +593,13 @@ mod tests {
         let store = MemStore::new();
         let events = UsageEvents::new(vec![Lane::Lab]).with_backlog_cap(2);
         store.set_usage_lanes(events.lanes());
-        let s = spec("s1", Some("t"));
-        store.create_sync(Some("t"), &s).await.unwrap();
+        let s = spec("s1", Some(PROJECT));
+        store.create_sync(Some(PROJECT), &s).await.unwrap();
         for _ in 0..2 {
-            store.enqueue_event(Some("t"), &json!({})).await.unwrap();
+            store
+                .enqueue_event(Some(PROJECT), &json!({}))
+                .await
+                .unwrap();
         }
         store
             .record_progress("s1", &progress(5, 0, 0, 0))

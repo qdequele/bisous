@@ -195,7 +195,7 @@ pub(crate) fn event(
     json!({
         "type": EVENT_TYPE,
         "occurred_at": at.to_rfc3339_opts(SecondsFormat::Millis, true),
-        "account_id": tenant,
+        "project_id": tenant,
         "api_key_id": null,
         "product": PRODUCT,
         "data": {

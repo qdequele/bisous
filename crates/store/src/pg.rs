@@ -812,10 +812,13 @@ impl UsageLedger for PgStore {
             rows.iter().map(pending_of).collect::<Result<_, _>>()?;
         pending.retain(|p| !p.usage.is_zero());
         pending.sort_by(|a, b| a.sync_id.cmp(&b.sync_id));
-        if !pending.is_empty() {
-            let ids: Vec<Uuid> = pending.iter().map(|_| Uuid::now_v7()).collect();
-            let tenants: Vec<Option<String>> = pending.iter().map(|p| p.tenant.clone()).collect();
-            let payloads: Vec<serde_json::Value> = pending.iter().map(event).collect();
+        // A row the builder sends nothing for is taken all the same.
+        let (tenants, payloads): (Vec<Option<String>>, Vec<serde_json::Value>) = pending
+            .iter()
+            .filter_map(|p| event(p).map(|payload| (p.tenant.clone(), payload)))
+            .unzip();
+        if !payloads.is_empty() {
+            let ids: Vec<Uuid> = payloads.iter().map(|_| Uuid::now_v7()).collect();
             sqlx::query(
                 "INSERT INTO lab_events_outbox (id, tenant_id, payload, lane)
                  SELECT u.id, u.tenant_id, u.payload, $4
@@ -830,7 +833,7 @@ impl UsageLedger for PgStore {
             .map_err(from_sqlx)?;
         }
         tx.commit().await.map_err(from_sqlx)?;
-        Ok(DrainOutcome::Enqueued(pending.len()))
+        Ok(DrainOutcome::Enqueued(payloads.len()))
     }
 
     async fn usage(

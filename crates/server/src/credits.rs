@@ -1,17 +1,22 @@
-//! Can a Lab tenant still spend? (Lab mode only.)
+//! Can a Lab project still spend? (Lab mode only.)
 //!
-//! `GET {LAB_URL}/internal/accounts/{id}` with the instance credentials
-//! (`X-Lab-Instance-Id` + `Authorization: Bearer <LAB_INSTANCE_SECRET>`),
-//! like glutony's `AccountCreditCache`: an answer younger than
-//! [`FRESH_FOR`] is reused without asking. When the Lab cannot answer, the
-//! last known answer is used, whatever its age: within [`STALE_FOR`]
-//! quietly, past it with a warning. A tenant the Lab never answered for is
-//! allowed: an unreachable Lab never holds every sync. After a failed call
-//! the Lab is not asked again for [`FAILURE_BACKOFF`] (any tenant), so a
-//! hung Lab costs one timeout per backoff, not one per check.
+//! The tenant a Lab caller acts for is a Lab project (its id is the
+//! `X-Connect-Tenant-Id` the Lab sends). `GET {LAB_URL}/internal/projects/{id}`
+//! with the instance credentials (`X-Lab-Instance-Id` +
+//! `Authorization: Bearer <LAB_INSTANCE_SECRET>`), like glutony's credit
+//! cache: an answer younger than [`FRESH_FOR`] is reused without asking.
+//! The project's syncs are held while the answer is not `active &&
+//! can_spend` (a deleted project answers `active: false`). When the Lab
+//! cannot answer, the last known answer is used, whatever its age: within
+//! [`STALE_FOR`] quietly, past it with a warning. A project the Lab never
+//! answered for is allowed: an unreachable Lab never holds every sync.
+//! After a failed call the Lab is not asked again for [`FAILURE_BACKOFF`]
+//! (any project), so a hung Lab costs one timeout per backoff, not one per
+//! check.
 //!
-//! Only tenant ids shaped like a Lab account id (a UUID) are checked; any
-//! other tenant (standalone, admin-chosen ids) can always spend.
+//! Only tenant ids shaped like a Lab project id (a UUID,
+//! [`is_lab_project`]) are checked; any other tenant (standalone,
+//! admin-chosen ids) can always spend.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -20,7 +25,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::config::LabEventsConfig;
-use crate::lab::H_INSTANCE_ID;
+use crate::lab::{H_INSTANCE_ID, is_lab_project};
 use crate::limits::LogLimiter;
 
 /// A lookup younger than this is reused without asking the Lab.
@@ -30,31 +35,22 @@ pub const FRESH_FOR: Duration = Duration::from_secs(30);
 pub const STALE_FOR: Duration = Duration::from_secs(300);
 /// After a failed call, the Lab is not asked again for this long.
 pub const FAILURE_BACKOFF: Duration = Duration::from_secs(10);
-/// The `message` of a sync held because its team is out of credits.
+/// The `message` of a sync held because its project cannot spend (its
+/// team is out of credits, or the project was deleted).
 pub const OUT_OF_CREDITS: &str = "out_of_credits";
 
-/// `GET /internal/accounts/{id}`. `can_spend` is the contract's answer;
-/// without it, an active account with a positive balance can spend
-/// (glutony's rule).
+/// `GET /internal/projects/{id}`: only what the hold decision needs (the
+/// contract's other fields are ignored). Both are required: an answer
+/// without them is malformed, and the last known answer stands.
 #[derive(Debug, Clone, Deserialize)]
-struct AccountLookup {
-    #[serde(default)]
+struct ProjectLookup {
     active: bool,
-    #[serde(default)]
-    can_spend: Option<bool>,
-    #[serde(default)]
-    credits: Option<Credits>,
+    can_spend: bool,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
-struct Credits {
-    balance: i64,
-}
-
-impl AccountLookup {
+impl ProjectLookup {
     fn can_spend(&self) -> bool {
-        self.can_spend
-            .unwrap_or_else(|| self.active && self.credits.is_some_and(|c| c.balance > 0))
+        self.active && self.can_spend
     }
 }
 
@@ -62,16 +58,6 @@ impl AccountLookup {
 struct Cached {
     at: Instant,
     can_spend: bool,
-}
-
-/// Is `id` a canonical (hyphenated, lowercase or uppercase) UUID? Also
-/// what makes it safe as a URL path segment.
-pub fn is_lab_account(id: &str) -> bool {
-    id.len() == 36
-        && id.char_indices().all(|(i, c)| match i {
-            8 | 13 | 18 | 23 => c == '-',
-            _ => c.is_ascii_hexdigit(),
-        })
 }
 
 pub struct CreditCache {
@@ -121,14 +107,14 @@ impl CreditCache {
         self
     }
 
-    fn url(&self, account: &str) -> String {
-        format!("{}/internal/accounts/{account}", self.lab.url)
+    fn url(&self, project: &str) -> String {
+        format!("{}/internal/projects/{project}", self.lab.url)
     }
 
-    async fn fetch(&self, account: &str) -> Result<bool, String> {
+    async fn fetch(&self, project: &str) -> Result<bool, String> {
         let resp = self
             .http
-            .get(self.url(account))
+            .get(self.url(project))
             .header(H_INSTANCE_ID, &self.lab.instance_id)
             .bearer_auth(self.lab.instance_secret.expose())
             .send()
@@ -144,17 +130,17 @@ impl CreditCache {
         if !status.is_success() {
             return Err(format!("status {}", status.as_u16()));
         }
-        let lookup: AccountLookup = resp
+        let lookup: ProjectLookup = resp
             .json()
             .await
             .map_err(|_| "malformed answer".to_owned())?;
         Ok(lookup.can_spend())
     }
 
-    /// May `tenant` keep spending? Never fails: see the module
+    /// May the project `tenant` keep spending? Never fails: see the module
     /// documentation for what an unreachable Lab means.
     pub async fn can_spend(&self, tenant: &str) -> bool {
-        if !is_lab_account(tenant) {
+        if !is_lab_project(tenant) {
             return true;
         }
         let cached = lock(&self.entries).get(tenant).copied();
@@ -195,8 +181,8 @@ impl CreditCache {
                                 suppressed,
                                 age_secs = c.at.elapsed().as_secs(),
                                 can_spend = c.can_spend,
-                                "the Lab cannot tell whether this team can spend; keeping the \
-                                 last known answer"
+                                "the Lab cannot tell whether this project can spend; keeping \
+                                 the last known answer"
                             );
                         }
                         c.can_spend
@@ -207,8 +193,8 @@ impl CreditCache {
                                 tenant,
                                 reason,
                                 suppressed,
-                                "the Lab cannot tell whether this team can spend and never did; \
-                                 letting its syncs run"
+                                "the Lab cannot tell whether this project can spend and never \
+                                 did; letting its syncs run"
                             );
                         }
                         true
@@ -228,7 +214,7 @@ mod tests {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    const ACCOUNT: &str = "11111111-2222-3333-4444-555555555555";
+    const PROJECT: &str = "11111111-2222-3333-4444-555555555555";
 
     fn cache(server: &MockServer) -> CreditCache {
         CreditCache::new(LabEventsConfig {
@@ -242,7 +228,7 @@ mod tests {
     async fn answer(server: &MockServer, body: serde_json::Value) {
         server.reset().await;
         Mock::given(method("GET"))
-            .and(path(format!("/internal/accounts/{ACCOUNT}")))
+            .and(path(format!("/internal/projects/{PROJECT}")))
             .and(header("x-lab-instance-id", "inst-1"))
             .and(header("authorization", "Bearer instance-secret"))
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
@@ -250,38 +236,53 @@ mod tests {
             .await;
     }
 
+    /// The Lab's answer, as `GET /internal/projects/{id}` gives it.
+    fn project(active: bool, can_spend: bool) -> serde_json::Value {
+        json!({
+            "project_id": PROJECT,
+            "account_id": "99999999-8888-7777-6666-555555555555",
+            "active": active,
+            "can_spend": can_spend,
+            "balance_micro_usd": if can_spend { 5_000_000 } else { 0 },
+            "tier": "free",
+            "limits": {"concurrent_jobs": 1},
+            "cache_ttl": 30,
+        })
+    }
+
     #[test]
-    fn only_lab_account_ids_are_checked() {
-        assert!(is_lab_account(ACCOUNT));
-        assert!(is_lab_account(&ACCOUNT.to_uppercase()));
+    fn only_lab_project_ids_are_checked() {
+        assert!(is_lab_project(PROJECT));
+        assert!(is_lab_project(&PROJECT.to_uppercase()));
         for id in [
             "team-a",
             "..",
             "11111111-2222-3333-4444-55555555555",
             "x".repeat(36).as_str(),
         ] {
-            assert!(!is_lab_account(id), "{id}");
+            assert!(!is_lab_project(id), "{id}");
         }
     }
 
     #[tokio::test]
     async fn the_answer_follows_the_lab_and_is_cached_while_fresh() {
         let server = MockServer::start().await;
-        answer(&server, json!({"active": true, "can_spend": true})).await;
+        answer(&server, project(true, true)).await;
         let c = cache(&server).with_windows(Duration::from_millis(200), Duration::from_secs(5));
-        assert!(c.can_spend(ACCOUNT).await);
-        answer(&server, json!({"active": true, "can_spend": false})).await;
-        assert!(c.can_spend(ACCOUNT).await, "still fresh");
+        assert!(c.can_spend(PROJECT).await);
+        answer(&server, project(true, false)).await;
+        assert!(c.can_spend(PROJECT).await, "still fresh");
         tokio::time::sleep(Duration::from_millis(250)).await;
-        assert!(!c.can_spend(ACCOUNT).await, "asked again once stale");
-        // Without `can_spend`, glutony's rule: active with a positive balance.
-        answer(&server, json!({"active": true, "credits": {"balance": 0}})).await;
+        assert!(!c.can_spend(PROJECT).await, "asked again once stale");
+        answer(&server, project(true, true)).await;
         tokio::time::sleep(Duration::from_millis(250)).await;
-        assert!(!c.can_spend(ACCOUNT).await);
-        answer(&server, json!({"active": true, "credits": {"balance": 12}})).await;
+        assert!(c.can_spend(PROJECT).await);
+        // A deleted project (or an inactive team) is held, whatever
+        // `can_spend` says.
+        answer(&server, project(false, true)).await;
         tokio::time::sleep(Duration::from_millis(250)).await;
-        assert!(c.can_spend(ACCOUNT).await);
-        // Not a Lab account: never asked.
+        assert!(!c.can_spend(PROJECT).await);
+        // Not a Lab project: never asked.
         server.reset().await;
         assert!(c.can_spend("team-a").await);
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -290,9 +291,9 @@ mod tests {
     #[tokio::test]
     async fn an_unreachable_lab_keeps_the_last_answer_and_never_holds_the_unknown() {
         let server = MockServer::start().await;
-        answer(&server, json!({"active": true, "can_spend": false})).await;
+        answer(&server, project(true, false)).await;
         let c = cache(&server).with_windows(Duration::from_millis(50), Duration::from_millis(100));
-        assert!(!c.can_spend(ACCOUNT).await);
+        assert!(!c.can_spend(PROJECT).await);
         // The Lab fails: within the stale window, then past it, the last
         // known answer holds.
         server.reset().await;
@@ -301,9 +302,9 @@ mod tests {
             .mount(&server)
             .await;
         tokio::time::sleep(Duration::from_millis(60)).await;
-        assert!(!c.can_spend(ACCOUNT).await, "stale but known");
+        assert!(!c.can_spend(PROJECT).await, "stale but known");
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!c.can_spend(ACCOUNT).await, "past the stale window: kept");
+        assert!(!c.can_spend(PROJECT).await, "past the stale window: kept");
         // Never answered for this one: allowed.
         let other = "99999999-2222-3333-4444-555555555555";
         assert!(c.can_spend(other).await);
@@ -316,6 +317,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_answer_without_active_and_can_spend_keeps_the_last_one() {
+        let server = MockServer::start().await;
+        answer(&server, project(true, false)).await;
+        let c = cache(&server).with_windows(Duration::ZERO, Duration::from_secs(5));
+        assert!(!c.can_spend(PROJECT).await);
+        // The pre-projects answer shape: malformed now.
+        answer(&server, json!({"active": true, "credits": {"balance": 12}})).await;
+        assert!(!c.can_spend(PROJECT).await, "the last known answer stands");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1, "asked");
+    }
+
+    #[tokio::test]
     async fn a_dead_lab_lets_everything_run() {
         let c = CreditCache::new(LabEventsConfig {
             url: "http://127.0.0.1:9".into(),
@@ -323,6 +336,6 @@ mod tests {
             instance_secret: Secret::new("s"),
         })
         .unwrap();
-        assert!(c.can_spend(ACCOUNT).await);
+        assert!(c.can_spend(PROJECT).await);
     }
 }

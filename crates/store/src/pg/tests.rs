@@ -171,7 +171,9 @@ async fn concurrent_progress_and_drains_lose_and_double_nothing() {
             })
         })
         .collect();
-    let build = |p: &PendingUsage| serde_json::json!({ "n": p.usage.documents_streamed, "b": p.usage.bytes });
+    let build = |p: &PendingUsage| {
+        Some(serde_json::json!({ "n": p.usage.documents_streamed, "b": p.usage.bytes }))
+    };
     let drainer = {
         let store = Arc::clone(&store);
         tokio::spawn(async move {

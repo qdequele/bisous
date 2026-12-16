@@ -279,8 +279,10 @@ pub struct PendingUsage {
     pub usage: Usage,
 }
 
-/// Turns pending usage into the payload of an outbox event.
-pub type EventBuilder<'a> = dyn Fn(&PendingUsage) -> serde_json::Value + Send + Sync + 'a;
+/// Turns pending usage into the payload of an outbox event. `None`: the
+/// usage is not sent on this lane (the Lab lane drops a tenant that is not
+/// a Lab project): it is taken and cleared all the same.
+pub type EventBuilder<'a> = dyn Fn(&PendingUsage) -> Option<serde_json::Value> + Send + Sync + 'a;
 
 /// Which pending rows [`UsageLedger::drain_usage`] takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,8 +345,8 @@ pub trait UsageLedger: Send + Sync {
     async fn pending_usage(&self, lane: Lane) -> Result<Vec<PendingUsage>, RepoError>;
 
     /// Atomically take the lane's pending rows that `which` selects,
-    /// enqueue one event per sync with non-zero units (built by `event`),
-    /// and clear what was taken. Takes nothing while the lane holds
+    /// enqueue one event per sync with non-zero units (built by `event`;
+    /// a row it builds no event for is dropped), and clear what was taken. Takes nothing while the lane holds
     /// `backlog_cap` unsent events or more (`0`: no cap): the usage keeps
     /// accumulating in its pending row (one per sync, bounded).
     ///
@@ -651,11 +653,11 @@ pub(crate) mod test_support {
         assert_eq!(store.pending_usage(Lane::Tinybird).await.unwrap().len(), 2);
 
         let build = |p: &PendingUsage| {
-            json!({
+            Some(json!({
                 "sync": p.sync_id,
                 "tenant": p.tenant,
                 "streamed": p.usage.documents_streamed,
-            })
+            }))
         };
         // A full lane takes nothing and keeps the usage pending.
         let lab_outbox = store.outbox(Lane::Lab);
@@ -754,6 +756,28 @@ pub(crate) mod test_support {
         assert_eq!(tb_outbox.count_unsent().await.unwrap(), 2);
         assert_eq!(lab_outbox.count_unsent().await.unwrap(), 1);
 
+        // A row the builder sends nothing for is taken and dropped.
+        store
+            .record_progress("gs", &units(2, 0, 0, 0, 0))
+            .await
+            .unwrap();
+        let skip = |_: &PendingUsage| None;
+        assert_eq!(
+            store
+                .drain_usage(Lane::Tinybird, UsageDrain::All(None), 0, &skip)
+                .await
+                .unwrap(),
+            DrainOutcome::Enqueued(0)
+        );
+        assert!(
+            store
+                .pending_usage(Lane::Tinybird)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(tb_outbox.count_unsent().await.unwrap(), 2);
+
         // No lanes: nothing accumulates.
         store.set_usage_lanes(&[]);
         store
@@ -784,7 +808,11 @@ pub(crate) mod test_support {
             .create_sync(Some("t"), &spec("ts", Some("t"), "products"))
             .await
             .unwrap();
-        let build = |p: &PendingUsage| json!({"s": p.usage.sync_seconds, "n": p.usage.documents_streamed, "b": p.usage.bytes});
+        let build = |p: &PendingUsage| {
+            Some(
+                json!({"s": p.usage.sync_seconds, "n": p.usage.documents_streamed, "b": p.usage.bytes}),
+            )
+        };
         let active = ["ts".to_owned()];
         let hour = Duration::from_secs(3600);
         let due = UsageDrain::Due {
