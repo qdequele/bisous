@@ -13,7 +13,7 @@ implements its side of this page.
 | Console route prefix | `/connect` |
 | Engine repo | `qdequele/bisous` |
 | Binary, image | `meili-connect`, `ghcr.io/qdequele/bisous` |
-| Tenant header (Lab → engine) | `X-Connect-Tenant-Id: <account id>` |
+| Tenant header (Lab → engine) | `X-Connect-Tenant-Id: <project id>` (the Lab project, a UUID) |
 | Lab-managed Meilisearch key name | `lab-connect` |
 | Deploy folder in qdq-server | `connect/` |
 
@@ -107,10 +107,12 @@ Rules:
   is accepted and bounded by one batch.)
 - A paused or held sync costs nothing.
 - Prices are sub-credit per document (1 credit = $0.01), so the Lab prices
-  per unit in micro-USD and carries fractions per account, as it already does
+  per unit in micro-USD and carries fractions per team, as it already does
   for pass-through provider cost.
-- A team out of credits: the Lab answers `can_spend: false` on the account
-  lookup; the engine sets that team's syncs to `Held` with the message
+- A project that cannot spend (its team is out of credits, or the project was
+  deleted): `GET /internal/projects/{project_id}` answers `can_spend: false`
+  (or `active: false`); the engine holds the syncs while `!(active &&
+  can_spend)`, setting that project's syncs to `Held` with the message
   `out_of_credits` and resumes them when credits are back. Nothing is torn
   down, so the origin keeps the position (bounded by the lag guard).
 
@@ -143,7 +145,7 @@ recorded, so at any time they equal the events sent plus what is pending.
   "id": "<UUIDv7>",
   "type": "usage.recorded",
   "occurred_at": "2026-11-19T10:00:00Z",
-  "account_id": "<tenant>",
+  "project_id": "<tenant: the Lab project id>",
   "api_key_id": null,
   "product": "connect",
   "data": {
@@ -222,7 +224,7 @@ engine sends it (it does since the schema has `syncStateData`).
   "id": "<UUIDv7>",
   "type": "sync.state_changed",
   "occurred_at": "2026-11-20T10:00:00.000Z",
-  "account_id": "<tenant>",
+  "project_id": "<tenant: the Lab project id>",
   "api_key_id": null,
   "product": "connect",
   "data": {
@@ -287,7 +289,7 @@ ids, Lab-tenants-only rule and settle window as the state event.
   "id": "<UUIDv7>",
   "type": "sync.health_changed",
   "occurred_at": "2026-11-20T10:00:00.000Z",
-  "account_id": "<tenant>",
+  "project_id": "<tenant: the Lab project id>",
   "api_key_id": null,
   "product": "connect",
   "data": {
@@ -343,7 +345,7 @@ window (a table does not flap).
   "id": "<UUIDv7>",
   "type": "sync.collections_discovered",
   "occurred_at": "2026-12-09T10:00:00.000Z",
-  "account_id": "<tenant>",
+  "project_id": "<tenant: the Lab project id>",
   "api_key_id": null,
   "product": "connect",
   "data": {
