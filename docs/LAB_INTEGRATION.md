@@ -106,14 +106,18 @@ Rules:
   the write and the checkpoint is counted twice at most once per crash; this
   is accepted and bounded by one batch.)
 - A paused or held sync costs nothing.
-- Prices are sub-credit per document (1 credit = $0.01), so the Lab prices
+- Prices are below a cent per document, so the Lab prices
   per unit in micro-USD and carries fractions per team, as it already does
   for pass-through provider cost.
-- A project that cannot spend (its team is out of credits, or the project was
-  deleted): `GET /internal/projects/{project_id}` answers `can_spend: false`
-  (or `active: false`); the engine holds the syncs while `!(active &&
-  can_spend)`, setting that project's syncs to `Held` with the message
-  `out_of_credits` and resumes them when credits are back. Nothing is torn
+- A project that cannot spend (its team's balance is used up, the project is
+  over its monthly budget, or it was deleted): `GET
+  /internal/projects/{project_id}` answers `can_spend: false` (or `active:
+  false`); the engine holds the syncs while `!(active && can_spend)`, setting
+  that project's syncs to `Held` with the message `out_of_credits` (a stable
+  marker, whatever the cause), and resumes them when the project can spend
+  again. The answer's optional `reason` (`balance`, `budget`, `inactive`)
+  only words the `402` a start gets: "no balance left" or "over its monthly
+  budget". Nothing is torn
   down, so the origin keeps the position (bounded by the lag guard).
 
 Worked examples: a first sync of 1 M rows of 1 KB costs $0.20 + $0.10 = $0.30.
@@ -207,7 +211,7 @@ engine sends it (it does since the schema has `syncStateData`).
 
 | reason | When |
 |---|---|
-| `insufficient_credits` | The team is out of credits (message `out_of_credits`) |
+| `insufficient_credits` | The project cannot spend: its team's balance is used up or it is over its monthly budget (message `out_of_credits`; the schema has no code for the budget, so both causes share it) |
 | `source_auth` | The source refused the credentials |
 | `source_unreachable` | The source host does not resolve, refuses or does not answer; the source is paused |
 | `source_config` | Publication, replication slot, privileges, tables or prerequisites; a host-policy refusal |
@@ -401,7 +405,7 @@ Everything in `docs/openapi.yaml`, plus:
 - **Analytics and billing reconciliation**: every usage flush is also sent to
   Tinybird (`tinybird/` in the engine repo: one append-only datasource with
   stable column names, a daily materialised view, a per-tenant pipe),
-  deduplicated by event id, at-least-once. The Lab's credits ledger stays the
+  deduplicated by event id, at-least-once. The Lab's balance ledger stays the
   billing source of truth; Tinybird is for dashboards and for checking the
   ledger against what the engine metered.
 - **Product analytics** (console): the Lab's existing analytics events for

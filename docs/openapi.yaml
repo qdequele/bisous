@@ -645,8 +645,10 @@ components:
             `GET /sources/dynamodb/trust` gives), `external_id_unavailable`
             (422, hosted server without `CONNECT_SECRET_KEY`: a tenant's
             role cannot be assumed),
-            `out_of_credits` (402, Lab mode: the project cannot spend; its
-            syncs are held and resume by themselves), `host_not_allowed` (422:
+            `out_of_credits` (402, Lab mode: the project cannot spend, its
+            team's balance being used up or the project over its monthly
+            budget, as the message says; its syncs are held and resume by
+            themselves), `host_not_allowed` (422:
             the host policy refuses the source or
             destination; the message names the host, never what it resolved
             to). For calls with the Lab token, source and Meilisearch errors

@@ -234,6 +234,14 @@ All notable changes to meili-connect are listed here. The format follows
 
 ### Changed
 
+- Lab mode: a start refused because the project cannot spend (`402
+  out_of_credits`, unchanged code) says why, from the optional `reason` of
+  `GET /internal/projects/{id}`: the team has no balance left, the project is
+  over its monthly budget, or it is inactive. The hold itself is unchanged
+  (message `out_of_credits`, reason `insufficient_credits`: the events schema
+  has no code for a budget). Messages and docs say "balance" instead of
+  "credits". The vendored Lab events schema follows the Lab's.
+
 - Lab tenants are Lab projects (Lab contract with projects): the
   `X-Connect-Tenant-Id` the Lab sends is a project id, every Lab event
   (`usage.recorded`, `sync.state_changed`, `sync.health_changed`,

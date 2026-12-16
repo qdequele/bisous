@@ -6,7 +6,9 @@
 //! `Authorization: Bearer <LAB_INSTANCE_SECRET>`), like glutony's credit
 //! cache: an answer younger than [`FRESH_FOR`] is reused without asking.
 //! The project's syncs are held while the answer is not `active &&
-//! can_spend` (a deleted project answers `active: false`). When the Lab
+//! can_spend` (a deleted project answers `active: false`); the answer's
+//! optional `reason` (`balance`, `budget`, `inactive`) only words the
+//! refusal ([`Refusal`]). When the Lab
 //! cannot answer, the last known answer is used, whatever its age: within
 //! [`STALE_FOR`] quietly, past it with a warning. A project the Lab never
 //! answered for is allowed: an unreachable Lab never holds every sync.
@@ -36,28 +38,93 @@ pub const STALE_FOR: Duration = Duration::from_secs(300);
 /// After a failed call, the Lab is not asked again for this long.
 pub const FAILURE_BACKOFF: Duration = Duration::from_secs(10);
 /// The `message` of a sync held because its project cannot spend (its
-/// team is out of credits, or the project was deleted).
+/// team's balance is used up, the project is over its monthly budget, or it
+/// was deleted). A stable marker the Lab console reads, whatever the cause.
 pub const OUT_OF_CREDITS: &str = "out_of_credits";
 
+/// Why a Lab project cannot spend, for the wording of a refusal only: the
+/// hold itself is the same whatever the cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The team's balance is used up (also a Lab answer without `reason`).
+    Balance,
+    /// The project reached its monthly budget.
+    Budget,
+    /// The project was deleted, or its team is inactive.
+    Inactive,
+}
+
+impl Refusal {
+    /// What a client is told when a start is refused.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Balance => {
+                "this project's team has no balance left: its syncs are held and resume by \
+                 themselves once the balance is topped up in the Lab console"
+            }
+            Self::Budget => {
+                "this project is over its monthly budget: its syncs are held and resume by \
+                 themselves once the budget is raised in the Lab console or the next month \
+                 starts"
+            }
+            Self::Inactive => {
+                "this project is not active in the Lab (deleted, or its team is inactive): \
+                 its syncs are held"
+            }
+        }
+    }
+
+    /// A short label for logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Balance => "balance",
+            Self::Budget => "budget",
+            Self::Inactive => "inactive",
+        }
+    }
+}
+
 /// `GET /internal/projects/{id}`: only what the hold decision needs (the
-/// contract's other fields are ignored). Both are required: an answer
-/// without them is malformed, and the last known answer stands.
+/// contract's other fields are ignored). `active` and `can_spend` are
+/// required: an answer without them is malformed, and the last known answer
+/// stands. `reason` is optional and only words the refusal.
 #[derive(Debug, Clone, Deserialize)]
 struct ProjectLookup {
     active: bool,
     can_spend: bool,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 impl ProjectLookup {
-    fn can_spend(&self) -> bool {
-        self.active && self.can_spend
+    /// `None` while the project may spend. Inactive wins over any reason; a
+    /// missing or unknown reason is the balance, the only cause a Lab that
+    /// predates `reason` had.
+    fn refusal(&self) -> Option<Refusal> {
+        if self.active && self.can_spend {
+            return None;
+        }
+        if !self.active {
+            return Some(Refusal::Inactive);
+        }
+        Some(match self.reason.as_deref() {
+            Some("budget") => Refusal::Budget,
+            Some("inactive") => Refusal::Inactive,
+            _ => Refusal::Balance,
+        })
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Cached {
     at: Instant,
-    can_spend: bool,
+    refusal: Option<Refusal>,
+}
+
+impl Cached {
+    fn can_spend(&self) -> bool {
+        self.refusal.is_none()
+    }
 }
 
 pub struct CreditCache {
@@ -111,7 +178,7 @@ impl CreditCache {
         format!("{}/internal/projects/{project}", self.lab.url)
     }
 
-    async fn fetch(&self, project: &str) -> Result<bool, String> {
+    async fn fetch(&self, project: &str) -> Result<Option<Refusal>, String> {
         let resp = self
             .http
             .get(self.url(project))
@@ -134,7 +201,13 @@ impl CreditCache {
             .json()
             .await
             .map_err(|_| "malformed answer".to_owned())?;
-        Ok(lookup.can_spend())
+        Ok(lookup.refusal())
+    }
+
+    /// Why the project `tenant` was last refused, from the last answer the
+    /// Lab gave (never asks): `None` when it may spend or was never asked.
+    pub fn refusal(&self, tenant: &str) -> Option<Refusal> {
+        lock(&self.entries).get(tenant).and_then(|c| c.refusal)
     }
 
     /// May the project `tenant` keep spending? Never fails: see the module
@@ -147,7 +220,7 @@ impl CreditCache {
         if let Some(c) = cached
             && c.at.elapsed() < self.fresh
         {
-            return c.can_spend;
+            return c.can_spend();
         }
         let backing_off = lock(&self.last_failure).is_some_and(|t| t.elapsed() < FAILURE_BACKOFF);
         let fetched = if backing_off {
@@ -156,23 +229,23 @@ impl CreditCache {
             self.fetch(tenant).await
         };
         match fetched {
-            Ok(can_spend) => {
+            Ok(refusal) => {
                 *lock(&self.last_failure) = None;
                 lock(&self.entries).insert(
                     tenant.to_owned(),
                     Cached {
                         at: Instant::now(),
-                        can_spend,
+                        refusal,
                     },
                 );
-                can_spend
+                refusal.is_none()
             }
             Err(reason) => {
                 if !backing_off {
                     *lock(&self.last_failure) = Some(Instant::now());
                 }
                 match cached {
-                    Some(c) if c.at.elapsed() < self.stale => c.can_spend,
+                    Some(c) if c.at.elapsed() < self.stale => c.can_spend(),
                     Some(c) => {
                         if let Some(suppressed) = lock(&self.log).allow() {
                             tracing::warn!(
@@ -180,12 +253,12 @@ impl CreditCache {
                                 reason,
                                 suppressed,
                                 age_secs = c.at.elapsed().as_secs(),
-                                can_spend = c.can_spend,
+                                can_spend = c.can_spend(),
                                 "the Lab cannot tell whether this project can spend; keeping \
                                  the last known answer"
                             );
                         }
-                        c.can_spend
+                        c.can_spend()
                     }
                     None => {
                         if let Some(suppressed) = lock(&self.log).allow() {
@@ -286,6 +359,44 @@ mod tests {
         server.reset().await;
         assert!(c.can_spend("team-a").await);
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_refusal_follows_the_labs_reason() {
+        let server = MockServer::start().await;
+        let c = cache(&server).with_windows(Duration::ZERO, Duration::from_secs(5));
+        for (reason, expected) in [
+            (json!("budget"), Refusal::Budget),
+            (json!("balance"), Refusal::Balance),
+            (json!("inactive"), Refusal::Inactive),
+            // A Lab that predates `reason`, or a reason this engine does not
+            // know: the balance.
+            (serde_json::Value::Null, Refusal::Balance),
+            (json!("quota"), Refusal::Balance),
+        ] {
+            let mut body = project(true, false);
+            body["reason"] = reason.clone();
+            answer(&server, body).await;
+            assert!(!c.can_spend(PROJECT).await);
+            assert_eq!(c.refusal(PROJECT), Some(expected), "{reason}");
+        }
+        // Inactive wins over any reason.
+        let mut body = project(false, false);
+        body["reason"] = json!("budget");
+        answer(&server, body).await;
+        assert!(!c.can_spend(PROJECT).await);
+        assert_eq!(c.refusal(PROJECT), Some(Refusal::Inactive));
+        // Spending again: no refusal.
+        answer(&server, project(true, true)).await;
+        assert!(c.can_spend(PROJECT).await);
+        assert_eq!(c.refusal(PROJECT), None);
+        // Never asked: nothing known.
+        assert_eq!(c.refusal("99999999-2222-3333-4444-555555555555"), None);
+        assert!(Refusal::Budget.message().contains("monthly budget"));
+        assert!(Refusal::Balance.message().contains("balance"));
+        for r in [Refusal::Balance, Refusal::Budget, Refusal::Inactive] {
+            assert!(!r.message().contains("credit"), "{r:?}");
+        }
     }
 
     #[tokio::test]

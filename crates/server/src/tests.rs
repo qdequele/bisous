@@ -3277,7 +3277,35 @@ async fn a_team_out_of_credits_is_held_and_resumes_with_its_credits() {
         .await;
         assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{action}: {body}");
         assert_eq!(body["code"], "out_of_credits");
+        let message = body["message"].as_str().unwrap_or_default();
+        assert!(message.contains("no balance left"), "{action}: {body}");
     }
+    // Over the project's monthly budget: the same hold and code, the
+    // message says the budget.
+    {
+        use wiremock::matchers::{method, path};
+        let mut answer = lab_project(TEAM, false);
+        answer["reason"] = serde_json::json!("budget");
+        lab_server.reset().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!("/internal/projects/{TEAM}")))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&lab_server)
+            .await;
+    }
+    let (status, body) = call(
+        &a.router,
+        "POST",
+        &format!("/syncs/{id}/resume"),
+        &lab(TEAM),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
+    assert_eq!(body["code"], "out_of_credits");
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(message.contains("over its monthly budget"), "{body}");
+    assert_eq!(status_of(&a, &id).await["message"], "out_of_credits");
     // A new sync can be created; it starts held.
     let new = create(&a, &lab(TEAM), "new").await;
     let st = status_of(&a, &new).await;

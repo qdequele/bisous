@@ -163,7 +163,7 @@
     "reason": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9_]{0,63}$",
-      "description": "Why it failed or stopped, as a stable code the Lab words for the user; the free-text message stays next to it. An open set: the Lab shows the message alone for a code it does not know. Known codes: insufficient_credits (the team has no credits), gateway_budget_exhausted, no_gateway (an AI step had no Gateway to call), destination_auth (Meilisearch rejected the key), destination_unreachable, destination_rejected (Meilisearch refused the documents or the index), source_auth (the source refused the credentials), source_not_found (404/410), source_unreachable, source_config (publication, slot, privilege or schema problem on the source), invalid_config (the crawl, pipeline or sync is invalid), invalid_input (the file or document could not be read), stalled (no progress), no_pages (nothing could be crawled), delete_guard (a mass delete was held back), resync_budget_spent, internal."
+      "description": "Why it failed or stopped, as a stable code the Lab words for the user; the free-text message stays next to it. An open set: the Lab shows the message alone for a code it does not know. Known codes: insufficient_balance (the team's balance is used up; insufficient_credits is the older name), gateway_budget_exhausted, no_gateway (an AI step had no Gateway to call), destination_auth (Meilisearch rejected the key), destination_unreachable, destination_rejected (Meilisearch refused the documents or the index), source_auth (the source refused the credentials), source_not_found (404/410), source_unreachable, source_config (publication, slot, privilege or schema problem on the source), invalid_config (the crawl, pipeline or sync is invalid), invalid_input (the file or document could not be read), stalled (no progress), no_pages (nothing could be crawled), delete_guard (a mass delete was held back), resync_budget_spent, internal."
     },
     "jobGroup": {
       "type": "object",
@@ -293,7 +293,7 @@
     },
     "budgetData": {
       "type": "object",
-      "description": "A Gateway budget a team set on one of its keys (scope key) or groups (scope group) ran out: requests on it are refused. Never the team's own credit lease, which the Lab tracks itself. Id: a UUIDv7 made when it is recorded and kept across retries; sent once per budget period.",
+      "description": "A Gateway budget a team set on one of its keys (scope key) or groups (scope group) ran out: requests on it are refused. Never the team's own balance lease, which the Lab tracks itself. Id: a UUIDv7 made when it is recorded and kept across retries; sent once per budget period.",
       "required": ["scope", "subject_id", "budget_max_micro_usd", "spent_micro_usd"],
       "additionalProperties": false,
       "properties": {

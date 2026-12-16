@@ -293,7 +293,7 @@ Every variable, with defaults, is in [`.env.example`](.env.example).
 | `CONNECT_HOST_POLICY` | `public` with `LAB_SERVICE_TOKEN`, else `any` | Which hosts sources and destinations may point at: `public`, `any` or `allowlist`. See [Host policy](#host-policy). |
 | `CONNECT_HOST_ALLOWLIST` | unset | With `allowlist`: comma-separated `host`, `host:port`, IP addresses and CIDRs. |
 | `CONNECT_EGRESS_IPS` | unset | The public IPs or CIDRs this server's connections leave from, comma- or space-separated. Published by `GET /network` for users' database allow-lists. Informational: the server does not check it. |
-| `LAB_URL`, `LAB_INSTANCE_ID`, `LAB_INSTANCE_SECRET` | unset | Lab mode: usage and sync state events, credit holds. All three or none. |
+| `LAB_URL`, `LAB_INSTANCE_ID`, `LAB_INSTANCE_SECRET` | unset | Lab mode: usage and sync state events, balance holds. All three or none. |
 | `USAGE_FLUSH_INTERVAL_SECS` | `60` | How often recorded usage with documents or bytes becomes events. |
 | `USAGE_IDLE_FLUSH_SECS` | `3600` | How long a running sync's `sync_seconds` alone (an idle sync) wait before they become an event (1-86400). |
 | `SYNC_EVENTS_SETTLE_SECS` | `30` | Lab mode: how long a sync's new phase must hold before `sync.state_changed` reports it (0-3600). Flapping between two phases inside it sends nothing. |
@@ -303,7 +303,7 @@ Every variable, with defaults, is in [`.env.example`](.env.example).
 | `SYNC_WAL_WARN_BYTES` | `1073741824` | Lab mode: WAL a sync's replication slot keeps that reports `warning` (cause `wal_retained`); half of a positive `max_slot_wal_keep_size` warns too when lower. `ok` again under 80 % of it. |
 | `LAB_SEND_INTERVAL_SECS` | `2` | How often the outbox lanes are delivered. |
 | `CREDITS_CHECK_INTERVAL_SECS` | `15` | Lab mode: how often each Lab project is asked whether it can spend. |
-| `CREDITS_CACHE_FRESH_SECS` / `CREDITS_CACHE_STALE_SECS` | `30` / `300` | How long a credits answer is reused, and kept quietly while the Lab cannot answer. |
+| `CREDITS_CACHE_FRESH_SECS` / `CREDITS_CACHE_STALE_SECS` | `30` / `300` | How long the Lab's can-spend answer is reused, and kept quietly while the Lab cannot answer. |
 | `METRICS_TOKEN` | unset | Bearer token of `GET /metrics`; unset: 404. Never a management token. |
 | `TINYBIRD_URL`, `TINYBIRD_TOKEN` | unset | Usage analytics in Tinybird. Both or neither. |
 | `MAX_LAG_HOLD_BYTES` / `MAX_LAG_HOLD_SECS` | unset | Lag guard: a stuck sync past these gets a `lag_warning`. |
@@ -401,7 +401,7 @@ sync; every `USAGE_FLUSH_INTERVAL_SECS` the pending rows that are due become
 one `usage.recorded` event per sync, in one transaction (nothing is lost on a
 crash, nothing is held in memory). A row is due when it holds documents or
 bytes (it carries the seconds accumulated so far), when its sync stopped
-(paused, held, failed, deleted, out of credits: the tail goes at once or at
+(paused, held, failed, deleted, out of balance: the tail goes at once or at
 the next flush; a graceful shutdown sends everything), or when it has held
 only `sync_seconds` for `USAGE_IDLE_FLUSH_SECS`: an idle sync sends about one
 event an hour, not one a minute, and no second is lost. `GET /usage` and the
@@ -429,15 +429,16 @@ is stable, the Lab deduplicates). The tenant is a Lab project and goes as
 `project_id`; global syncs, and tenants that are not a UUID, are never sent
 to the Lab.
 
-**Out of credits.** In Lab mode the server asks
+**Balance and budget.** In Lab mode the server asks
 `GET <LAB_URL>/internal/projects/{id}` whether each project (the tenant, a
 UUID) can spend: `active && can_spend` (an answer is reused for 30 s; when the
 Lab cannot answer the last known answer stands, and a project never answered
-for runs). A project that cannot spend (its team is out of credits, or it was
-deleted) has its
+for runs). A project that cannot spend (its team's balance is used up, it is
+over its monthly budget, or it was deleted) has its
 running syncs set to `held` with the message `out_of_credits` (nothing torn
 down: the origin keeps the position); new syncs are created held; `release`,
-`resume` and `resync` answer `402 out_of_credits`. They resume by themselves
+`resume` and `resync` answer `402 out_of_credits`, whose message says whether
+the balance or the budget stops it. They resume by themselves
 once the project can spend again, also after a restart. A pause wins.
 
 ### Telemetry and analytics

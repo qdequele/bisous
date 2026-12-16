@@ -373,7 +373,9 @@ not UUIDs (standalone use) are never checked with the Lab nor reported to it.
 `CreditCache` asks `GET <LAB_URL>/internal/projects/{id}` (30 s fresh; when
 the Lab cannot answer, the last known answer stands, quietly for 300 s then
 with a warning, and a project never answered for runs). A project can spend
-while `active && can_spend` (a deleted project answers `active: false`).
+while `active && can_spend` (a deleted project answers `active: false`); the
+answer's optional `reason` (`balance`, `budget`, `inactive`) only words the
+`402` (`Refusal`): the hold and its message are the same for every cause.
 Every `CREDITS_CHECK_INTERVAL_SECS` the manager holds the running syncs of a
 project that cannot spend (`Held`, message `out_of_credits`, supervisor
 stopped, nothing torn down) and restarts the syncs it held once the project
