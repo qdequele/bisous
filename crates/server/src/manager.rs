@@ -362,6 +362,14 @@ impl SyncManager {
         }
     }
 
+    /// Why the sync's project was last refused, from the cached answer.
+    fn refusal(&self, tenant: Option<&str>) -> Option<crate::credits::Refusal> {
+        match (&self.credits, tenant) {
+            (Some(credits), Some(tenant)) => credits.refusal(tenant),
+            _ => None,
+        }
+    }
+
     pub fn is_credit_held(&self, sync_id: &str) -> bool {
         lock(&self.credit_held).contains(sync_id)
     }
@@ -393,7 +401,9 @@ impl SyncManager {
                 self.hold_for_credits(&spec.id).await?;
             }
         }
-        Err(ApiError::out_of_credits())
+        Err(ApiError::out_of_credits(
+            self.refusal(spec.tenant.as_deref()),
+        ))
     }
 
     /// Hold the running syncs of every team that cannot spend, and resume
@@ -432,7 +442,10 @@ impl SyncManager {
             };
             if running {
                 self.hold_for_credits(id).await?;
-                info!(sync_id = %id, tenant, "team out of credits: sync held");
+                let why = self
+                    .refusal(Some(tenant))
+                    .map(crate::credits::Refusal::as_str);
+                info!(sync_id = %id, tenant, why, "project cannot spend: sync held");
             }
             return Ok(());
         }

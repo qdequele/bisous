@@ -367,14 +367,20 @@ carries a tenant or a sync id. Only `METRICS_TOKEN` is accepted.
 
 ## Credits (`server::credits`, Lab mode)
 
-`CreditCache` asks `GET <LAB_URL>/internal/accounts/{id}` (30 s fresh; when
+A Lab tenant is a Lab project: its id (a UUID) is the `X-Connect-Tenant-Id`
+the Lab sends, and every Lab event names it as `project_id`. Tenants that are
+not UUIDs (standalone use) are never checked with the Lab nor reported to it.
+`CreditCache` asks `GET <LAB_URL>/internal/projects/{id}` (30 s fresh; when
 the Lab cannot answer, the last known answer stands, quietly for 300 s then
-with a warning, and a team never answered for runs). Every
-`CREDITS_CHECK_INTERVAL_SECS` the manager holds the running syncs of a team
-that cannot spend (`Held`, message `out_of_credits`, supervisor stopped,
-nothing torn down) and restarts the syncs it held once the team can spend;
-the state survives a restart (boot leaves them idle). Starting a sync of
-such a team (`resume`, `resync`, `release`) answers `402`.
+with a warning, and a project never answered for runs). A project can spend
+while `active && can_spend` (a deleted project answers `active: false`); the
+answer's optional `reason` (`balance`, `budget`, `inactive`) only words the
+`402` (`Refusal`): the hold and its message are the same for every cause.
+Every `CREDITS_CHECK_INTERVAL_SECS` the manager holds the running syncs of a
+project that cannot spend (`Held`, message `out_of_credits`, supervisor
+stopped, nothing torn down) and restarts the syncs it held once the project
+can spend; the state survives a restart (boot leaves them idle). Starting a
+sync of such a project (`resume`, `resync`, `release`) answers `402`.
 
 ## Host policy
 

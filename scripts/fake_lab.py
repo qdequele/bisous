@@ -9,10 +9,11 @@ meili-connect calls.
   answers 401 when either is wrong, appends every event of a good batch to
   <workdir>/lab_events.jsonl (one JSON object per line, deduplicated by id
   as the Lab does) and answers {"accepted": [ids]}.
-- GET /internal/accounts/<id>: checks X-Lab-Instance-Id and the bearer
-  secret; answers {"active": true, "credits": {"balance": n},
-  "can_spend": <bool>} where <bool> is the content of <workdir>/can_spend
-  ("false" holds the team; anything else, or no file, lets it spend).
+- GET /internal/projects/<id>: checks X-Lab-Instance-Id and the bearer
+  secret; answers {"project_id": <id>, "active": true,
+  "balance_micro_usd": n, "can_spend": <bool>} where <bool> is the content
+  of <workdir>/can_spend ("false" holds the project with reason "balance";
+  anything else, or no file, lets it spend).
 
 Standard library only.
 """
@@ -64,7 +65,7 @@ class Lab(BaseHTTPRequestHandler):
         self.answer(200, {"accepted": [e["id"] for e in events]})
 
     def do_GET(self):
-        prefix = "/internal/accounts/"
+        prefix = "/internal/projects/"
         if not self.path.startswith(prefix):
             return self.answer(404, {"error": "not found"})
         if (
@@ -76,16 +77,16 @@ class Lab(BaseHTTPRequestHandler):
             can_spend = open(CAN_SPEND).read().strip() != "false"
         except FileNotFoundError:
             can_spend = True
-        account = self.path[len(prefix):]
-        self.answer(
-            200,
-            {
-                "active": True,
-                "account_id": account,
-                "credits": {"balance": 100 if can_spend else 0},
-                "can_spend": can_spend,
-            },
-        )
+        project = self.path[len(prefix):]
+        body = {
+            "project_id": project,
+            "active": True,
+            "balance_micro_usd": 5_000_000 if can_spend else 0,
+            "can_spend": can_spend,
+        }
+        if not can_spend:
+            body["reason"] = "balance"
+        self.answer(200, body)
 
 
 ThreadingHTTPServer(("127.0.0.1", PORT), Lab).serve_forever()

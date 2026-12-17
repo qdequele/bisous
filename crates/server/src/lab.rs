@@ -33,6 +33,19 @@ pub const H_INSTANCE_ID: &str = "x-lab-instance-id";
 pub const H_TIMESTAMP: &str = "x-lab-timestamp";
 pub const H_SIGNATURE: &str = "x-lab-signature";
 
+/// Is `tenant` a Lab project id, a canonical (hyphenated, lowercase or
+/// uppercase) UUID? Only those are reported to the Lab and checked with it
+/// (the contract types `project_id` as a UUID); any other tenant
+/// (standalone, admin-chosen ids) never reaches the Lab. Also what makes it
+/// safe as a URL path segment.
+pub fn is_lab_project(tenant: &str) -> bool {
+    tenant.len() == 36
+        && tenant.char_indices().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
 /// Events per batch.
 pub const BATCH_SIZE: u32 = 500;
 /// How long a leased batch is held before another round may take it.

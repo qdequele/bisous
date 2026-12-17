@@ -6,7 +6,7 @@
 #   E2E_SKIP_MONGO=1 scripts/e2e.sh
 #
 # The main server runs standalone (host policy `any`) with a fake Lab
-# (scripts/fake_lab.py: signed usage events, account lookups) and
+# (scripts/fake_lab.py: signed usage events, project lookups) and
 # METRICS_TOKEN; a second one runs with CONNECT_HOST_POLICY=public to check
 # what it refuses.
 #
@@ -30,7 +30,7 @@ TIMEOUT="${E2E_TIMEOUT:-120}"
 METRICS_TOKEN="e2e-metrics-$$"
 LAB_INSTANCE="e2e-instance"
 LAB_SECRET="e2e-lab-secret-$$"
-# A Lab account id (a UUID): its syncs are metered and credit-checked.
+# A Lab project id (a UUID): its syncs are metered and credit-checked.
 TEAM="0b9f6c1e-5d1a-4c3e-9a7b-2f4e6d8c0a11"
 
 SERVER_PID=""
@@ -395,10 +395,10 @@ fi
 
 # ------------------------------------------------------------------ metering, Lab, credits, metrics
 #
-# A tenant's sync (the admin key acting for the Lab account $TEAM) on its own
+# A tenant's sync (the admin key acting for the Lab project $TEAM) on its own
 # table: its units must be exactly what was synced, the same in /usage, in
 # the status and in the signed usage.recorded events the fake Lab received;
-# then the fake Lab says the team cannot spend, and the sync is held and
+# then the fake Lab says the project cannot spend, and the sync is held and
 # resumes with the credits.
 
 tapi() { # <method> <path> [json body], as the admin acting for $TEAM
@@ -532,12 +532,12 @@ scenario_metering() {
   local shape
   shape=$(jq -s -c --arg id "$METERED_ID" --arg team "$TEAM" \
     '[.[] | select(.data.job_id == $id)] | all(.type == "usage.recorded" and .product == "connect"
-      and .account_id == $team and .api_key_id == null and .data.operation == "sync"
+      and .project_id == $team and (has("account_id") | not) and .api_key_id == null and .data.operation == "sync"
       and .data.description == "postgres → metered" and (.data.units | keys | length) == 5)' \
     "$WORK/lab_events.jsonl")
   [[ "$shape" == true ]] || { fail "$name" "an event does not have the contract's shape: $(head -n1 "$WORK/lab_events.jsonl")"; return; }
   # Global syncs are never sent to the Lab.
-  [[ "$(jq -s --arg team "$TEAM" '[.[] | select(.account_id != $team)] | length' "$WORK/lab_events.jsonl")" == 0 ]] \
+  [[ "$(jq -s --arg team "$TEAM" '[.[] | select(.project_id != $team)] | length' "$WORK/lab_events.jsonl")" == 0 ]] \
     || { fail "$name" "the Lab received usage of another scope"; return; }
   [[ "$(tapi_code POST "/syncs/$METERED_ID/resume")" == 200 ]] || { fail "$name" "resume refused"; return; }
   pass "$name ($expected_bytes bytes, $(jq -r .sync_seconds <<<"$totals") s, $(wc -l <"$WORK/lab_events.jsonl" | tr -d ' ') Lab events)"

@@ -1,11 +1,12 @@
-//! `sync.state_changed`: tells the Lab when a tenant's sync changes phase,
+//! `sync.state_changed`: tells the Lab when a project's sync changes phase,
 //! through the same signed outbox as usage (`crate::lab`).
 //!
 //! Every phase the engine or the manager persists goes through
 //! [`crate::usage::MeteredStore::save`], which reports it here
 //! ([`SyncEvents::observe`]); a deletion is reported by the manager
-//! ([`SyncEvents::deleted`]). Only Lab tenants' syncs are tracked, and only
-//! when the Lab events are configured.
+//! ([`SyncEvents::deleted`]). Only the syncs of Lab projects (a tenant that
+//! is a UUID, [`crate::lab::is_lab_project`]) are tracked, and only when the
+//! Lab events are configured. Every event names the tenant as `project_id`.
 //!
 //! **No floods.** A change is not sent at once: it waits until its phase has
 //! held for the settle window ([`DEFAULT_SETTLE`]). A newer change replaces
@@ -158,7 +159,7 @@ fn event(sync_id: &str, tenant: &str, label: &str, c: &Change) -> Value {
     json!({
         "type": EVENT_TYPE,
         "occurred_at": c.at.to_rfc3339_opts(SecondsFormat::Millis, true),
-        "account_id": tenant,
+        "project_id": tenant,
         "api_key_id": null,
         "product": PRODUCT,
         "data": data,
@@ -218,12 +219,16 @@ impl SyncEvents {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Track a tenant's sync (idempotent; a new spec renames it). Global
-    /// syncs are never reported.
+    /// Track a Lab project's sync (idempotent; a new spec renames it).
+    /// Global syncs, and tenants that are not Lab projects, are never
+    /// reported: the Lab would refuse them.
     pub fn register(&self, spec: &SyncSpec) {
         let (Some(_), Some(tenant)) = (&self.outbox, &spec.tenant) else {
             return;
         };
+        if !crate::lab::is_lab_project(tenant) {
+            return;
+        }
         let label = description(spec);
         let mut inner = self.lock();
         match inner.syncs.get_mut(&spec.id) {
@@ -587,7 +592,7 @@ pub(crate) mod tests {
         events.observe(s);
     }
 
-    /// A Lab account id (the contract wants a UUID).
+    /// A Lab project id (the contract wants a UUID).
     const TENANT: &str = "0190c5a0-0000-7000-8000-000000000000";
 
     /// The vendored Lab contract (`contracts/vendor/lab/`).
@@ -699,7 +704,7 @@ pub(crate) mod tests {
         let all = sent(&store).await;
         assert_eq!(all[0]["type"], EVENT_TYPE);
         assert_eq!(all[0]["product"], "connect");
-        assert_eq!(all[0]["account_id"], TENANT);
+        assert_eq!(all[0]["project_id"], TENANT);
         assert_eq!(
             all[0]["data"],
             json!({"sync_id": "s1", "sync_name": "postgres → products",
@@ -862,8 +867,8 @@ pub(crate) mod tests {
         let events = SyncEvents::new(store.clone() as Arc<dyn LabOutbox>)
             .with_settle(Duration::ZERO)
             .with_backlog_cap(1);
-        events.register(&spec("s1", Some("t")));
-        store.enqueue_event(Some("t"), &json!({})).await.unwrap();
+        events.register(&spec("s1", Some(TENANT)));
+        store.enqueue_event(Some(TENANT), &json!({})).await.unwrap();
         save(&events, &state("s1", SyncPhase::Snapshotting, false, None));
         assert_eq!(events.flush(false).await, 0);
         let lease = store
@@ -1033,9 +1038,13 @@ pub(crate) mod tests {
             lease.events[0].payload,
             json!({"tenant": TENANT, "label": "postgres → products"})
         );
-        // Not a tenant's sync, an unknown one, no Lab: nothing, and no call.
+        // Not a tenant's sync, not a Lab project's, an unknown one, no Lab:
+        // nothing, and no call.
         events.register(&spec("g", None));
         assert!(!events.enqueue_now("g", |_, _| unreachable!()).await);
+        events.register(&spec("t", Some("team-a")));
+        assert!(!events.tracks("t"));
+        assert!(!events.enqueue_now("t", |_, _| unreachable!()).await);
         assert!(!events.enqueue_now("nope", |_, _| unreachable!()).await);
         let off = SyncEvents::disabled();
         off.register(&spec("s1", Some(TENANT)));

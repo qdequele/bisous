@@ -88,13 +88,16 @@ impl ApiError {
         )
     }
 
-    /// The sync's team has no credits left (Lab mode).
-    pub fn out_of_credits() -> Self {
+    /// The sync's project cannot spend (Lab mode): `refusal` says why, the
+    /// balance when unknown. The code stays `out_of_credits` whatever the
+    /// cause.
+    pub fn out_of_credits(refusal: Option<crate::credits::Refusal>) -> Self {
         Self::new(
             StatusCode::PAYMENT_REQUIRED,
             crate::credits::OUT_OF_CREDITS,
-            "this team has no credits left: its syncs are held and resume by themselves once \
-             credits are added in the Lab console",
+            refusal
+                .unwrap_or(crate::credits::Refusal::Balance)
+                .message(),
         )
     }
 

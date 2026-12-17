@@ -2663,8 +2663,9 @@ async fn boot_keeps_a_sync_held_for_credits_until_they_are_back() {
 
 #[tokio::test]
 async fn engine_progress_becomes_usage_events_for_tenant_syncs() {
+    const PROJECT: &str = "0190c5a0-0000-7000-8000-0000000000ab";
     let a = app(locked());
-    let id = create(&a, &lab("team-a"), "s").await;
+    let id = create(&a, &lab(PROJECT), "s").await;
     let global = create(&a, &admin(), "g").await;
     let usage = Arc::clone(a.state.manager.usage());
     let snapshot = async |id: &str| -> u64 {
@@ -2684,7 +2685,7 @@ async fn engine_progress_becomes_usage_events_for_tenant_syncs() {
             .any(|p| p.sync_id == id && p.usage.documents_snapshot == 3)
             && a.store
                 .progress(
-                    Some("team-a"),
+                    Some(PROJECT),
                     &id,
                     chrono::NaiveDate::MIN,
                     chrono::NaiveDate::MAX,
@@ -2707,7 +2708,7 @@ async fn engine_progress_becomes_usage_events_for_tenant_syncs() {
         .unwrap();
     assert_eq!(lease.events.len(), 1);
     let e = &lease.events[0].payload;
-    assert_eq!(e["account_id"], "team-a");
+    assert_eq!(e["project_id"], PROJECT);
     assert_eq!(e["data"]["job_id"], id.as_str());
     assert_eq!(e["data"]["units"]["documents_snapshot"], 3);
     assert_eq!(e["data"]["units"]["documents_streamed"], 0);
@@ -2733,7 +2734,7 @@ async fn engine_progress_becomes_usage_events_for_tenant_syncs() {
         &a.router,
         "DELETE",
         &format!("/syncs/{id}"),
-        &lab("team-a"),
+        &lab(PROJECT),
         None,
     )
     .await;
@@ -2800,7 +2801,7 @@ async fn phase_changes_become_sync_state_events_for_tenant_syncs() {
     );
     let sent = drain().await;
     assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0]["account_id"], TEAM);
+    assert_eq!(sent[0]["project_id"], TEAM);
     assert_eq!(
         sent[0]["data"],
         json!({"sync_id": id, "sync_name": "postgres → items",
@@ -2869,8 +2870,9 @@ async fn phase_changes_become_sync_state_events_for_tenant_syncs() {
 /// when it stops. `/usage` always equals the events plus what is pending.
 #[tokio::test]
 async fn idle_seconds_wait_for_activity_the_idle_period_or_a_stop() {
+    const PROJECT: &str = "0190c5a0-0000-7000-8000-0000000000ac";
     let a = app(locked());
-    let id = create(&a, &lab("team-a"), "s").await;
+    let id = create(&a, &lab(PROJECT), "s").await;
     let usage = Arc::clone(a.state.manager.usage());
     let units = [
         "documents_streamed",
@@ -2904,7 +2906,7 @@ async fn idle_seconds_wait_for_activity_the_idle_period_or_a_stop() {
     };
     // `/usage` = what was sent + what is pending, unit by unit.
     let consistent = async || {
-        let (_, body) = call(&a.router, "GET", "/usage", &lab("team-a"), None).await;
+        let (_, body) = call(&a.router, "GET", "/usage", &lab(PROJECT), None).await;
         let pending = a.store.pending_usage(Lane::Lab).await.unwrap();
         let sent = sent.lock().unwrap().clone();
         for u in units {
@@ -2949,7 +2951,7 @@ async fn idle_seconds_wait_for_activity_the_idle_period_or_a_stop() {
     };
 
     // The snapshot is billable: it goes at the next flush.
-    wait_for(async || status_of_tenant(&a, &id, "team-a").await["phase"] == "streaming").await;
+    wait_for(async || status_of_tenant(&a, &id, PROJECT).await["phase"] == "streaming").await;
     assert_eq!(a.state.manager.active_ids(), vec![id.clone()]);
     assert_eq!(flush().await, 1);
     assert_eq!(take().await[0]["data"]["units"]["documents_snapshot"], 3);
@@ -2964,7 +2966,7 @@ async fn idle_seconds_wait_for_activity_the_idle_period_or_a_stop() {
         consistent().await;
     }
     assert_eq!(pending_seconds().await, before + 300);
-    let status = status_of_tenant(&a, &id, "team-a").await;
+    let status = status_of_tenant(&a, &id, PROJECT).await;
     assert!(status["sync_seconds"].as_u64().unwrap() >= 300, "{status}");
     // The idle period passes: one event with all of them.
     a.store.age_pending_usage(crate::usage::DEFAULT_IDLE_FLUSH);
@@ -3002,7 +3004,7 @@ async fn idle_seconds_wait_for_activity_the_idle_period_or_a_stop() {
         &a.router,
         "POST",
         &format!("/syncs/{id}/pause"),
-        &lab("team-a"),
+        &lab(PROJECT),
         None,
     )
     .await;
@@ -3022,7 +3024,7 @@ async fn idle_seconds_wait_for_activity_the_idle_period_or_a_stop() {
     consistent().await;
 
     // A graceful stop sends everything, idle seconds included.
-    let other = create(&a, &lab("team-a"), "t").await;
+    let other = create(&a, &lab(PROJECT), "t").await;
     wait_for(async || a.state.manager.active_ids().contains(&other)).await;
     a.store.record_progress(&other, &seconds(9)).await.unwrap();
     usage.flush_all(&*a.store).await.unwrap();
@@ -3170,15 +3172,28 @@ async fn phase_names_match_the_spec() {
 
 const TEAM: &str = "11111111-2222-3333-4444-555555555555";
 
-/// The fake Lab answers the account lookup with `can_spend`.
+/// `GET /internal/projects/{id}` as the Lab answers it.
+fn lab_project(project: &str, can_spend: bool) -> Value {
+    json!({
+        "project_id": project,
+        "account_id": "99999999-8888-7777-6666-555555555555",
+        "active": true,
+        "can_spend": can_spend,
+        "balance_micro_usd": if can_spend { 1_000_000 } else { 0 },
+        "tier": "free",
+        "limits": {},
+        "cache_ttl": 30,
+    })
+}
+
+/// The fake Lab answers the project lookup with `can_spend`.
 async fn lab_answers(server: &wiremock::MockServer, can_spend: bool) {
     use wiremock::matchers::{method, path};
     server.reset().await;
     wiremock::Mock::given(method("GET"))
-        .and(path(format!("/internal/accounts/{TEAM}")))
+        .and(path(format!("/internal/projects/{TEAM}")))
         .respond_with(
-            wiremock::ResponseTemplate::new(200)
-                .set_body_json(json!({"active": true, "can_spend": can_spend})),
+            wiremock::ResponseTemplate::new(200).set_body_json(lab_project(TEAM, can_spend)),
         )
         .mount(server)
         .await;
@@ -3262,7 +3277,35 @@ async fn a_team_out_of_credits_is_held_and_resumes_with_its_credits() {
         .await;
         assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{action}: {body}");
         assert_eq!(body["code"], "out_of_credits");
+        let message = body["message"].as_str().unwrap_or_default();
+        assert!(message.contains("no balance left"), "{action}: {body}");
     }
+    // Over the project's monthly budget: the same hold and code, the
+    // message says the budget.
+    {
+        use wiremock::matchers::{method, path};
+        let mut answer = lab_project(TEAM, false);
+        answer["reason"] = serde_json::json!("budget");
+        lab_server.reset().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!("/internal/projects/{TEAM}")))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&lab_server)
+            .await;
+    }
+    let (status, body) = call(
+        &a.router,
+        "POST",
+        &format!("/syncs/{id}/resume"),
+        &lab(TEAM),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
+    assert_eq!(body["code"], "out_of_credits");
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(message.contains("over its monthly budget"), "{body}");
+    assert_eq!(status_of(&a, &id).await["message"], "out_of_credits");
     // A new sync can be created; it starts held.
     let new = create(&a, &lab(TEAM), "new").await;
     let st = status_of(&a, &new).await;
@@ -4295,7 +4338,7 @@ async fn health_crossings_become_sync_health_events_for_tenant_syncs() {
     sync_health::sample_lag(&manager, &config).await;
     let sent = health().await;
     assert_eq!(sent.len(), 1, "{sent:?}");
-    assert_eq!(sent[0]["account_id"], TEAM);
+    assert_eq!(sent[0]["project_id"], TEAM);
     assert_eq!(
         sent[0]["data"],
         json!({"sync_id": id, "sync_name": "postgres → items", "status": "warning",
@@ -4492,7 +4535,7 @@ async fn a_table_created_at_the_origin_is_proposed_once() {
     assert_eq!(sync_discovery::probe(&manager, &cancel).await, 2);
     let sent = discovery_events(&a).await;
     assert_eq!(sent.len(), 1, "the tenant's sync only: {sent:?}");
-    assert_eq!(sent[0]["account_id"], TEAM);
+    assert_eq!(sent[0]["project_id"], TEAM);
     assert_eq!(sent[0]["product"], "connect");
     assert_eq!(
         sent[0]["data"],

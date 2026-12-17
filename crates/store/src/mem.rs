@@ -593,7 +593,8 @@ impl UsageLedger for MemStore {
             if p.usage.is_zero() {
                 continue;
             }
-            enqueue(&mut inner, lane, p.tenant.as_deref(), &event(&p));
+            let Some(payload) = event(&p) else { continue };
+            enqueue(&mut inner, lane, p.tenant.as_deref(), &payload);
             enqueued += 1;
         }
         Ok(DrainOutcome::Enqueued(enqueued))

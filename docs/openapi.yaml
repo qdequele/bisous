@@ -7,7 +7,8 @@ info:
     DynamoDB and Firestore into Meilisearch.
 
     **Auth.** `Authorization: Bearer <LAB_SERVICE_TOKEN>` requires
-    `X-Connect-Tenant-Id` and scopes every call to that tenant.
+    `X-Connect-Tenant-Id` and scopes every call to that tenant: for the
+    Meilisearch Lab, a Lab project id.
     `Authorization: Bearer <ADMIN_API_KEY>` is the global scope and may pass
     `X-Connect-Tenant-Id` to act for a tenant. With neither variable set the
     server runs in open mode (global scope, no token). `/health` is always
@@ -422,7 +423,7 @@ paths:
       - { $ref: "#/components/parameters/TenantId" }
     post:
       summary: Start a stopped sync again (paused, held or failed)
-      description: A no-op when the sync is running. `402 out_of_credits` while its team cannot spend (Lab mode).
+      description: A no-op when the sync is running. `402 out_of_credits` while its project cannot spend (Lab mode).
       responses:
         "200": { $ref: "#/components/responses/Status" }
         "401": { $ref: "#/components/responses/Error" }
@@ -439,7 +440,7 @@ paths:
         The snapshot goes into shadow indexes that are swapped in when
         complete, so search keeps serving the old data meanwhile. Its
         documents are metered as `documents_snapshot`. `402 out_of_credits`
-        while its team cannot spend (Lab mode).
+        while its project cannot spend (Lab mode).
       responses:
         "200": { $ref: "#/components/responses/Status" }
         "401": { $ref: "#/components/responses/Error" }
@@ -456,7 +457,7 @@ paths:
         A `TRUNCATE` or a mass delete above `mass_delete_guard` holds the sync
         (phase `held`) instead of emptying the index. Releasing applies it.
         A sync held with `out_of_credits` cannot be released: `402
-        out_of_credits` while its team cannot spend; it resumes by itself
+        out_of_credits` while its project cannot spend; it resumes by itself
         once it can.
       responses:
         "200": { $ref: "#/components/responses/Status" }
@@ -577,7 +578,7 @@ components:
       name: X-Connect-Tenant-Id
       in: header
       required: false
-      description: Required with the Lab service token; optional with the admin key; ignored in open mode.
+      description: The tenant a call acts for (from the Meilisearch Lab, the project id). Required with the Lab service token; optional with the admin key; ignored in open mode.
       schema: { type: string, maxLength: 128, pattern: "^[A-Za-z0-9_.:-]+$" }
     SyncId:
       name: id
@@ -644,8 +645,10 @@ components:
             `GET /sources/dynamodb/trust` gives), `external_id_unavailable`
             (422, hosted server without `CONNECT_SECRET_KEY`: a tenant's
             role cannot be assumed),
-            `out_of_credits` (402, Lab mode: the team cannot spend; its
-            syncs are held and resume by themselves), `host_not_allowed` (422:
+            `out_of_credits` (402, Lab mode: the project cannot spend, its
+            team's balance being used up or the project over its monthly
+            budget, as the message says; its syncs are held and resume by
+            themselves), `host_not_allowed` (422:
             the host policy refuses the source or
             destination; the message names the host, never what it resolved
             to). For calls with the Lab token, source and Meilisearch errors
