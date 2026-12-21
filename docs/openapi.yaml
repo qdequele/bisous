@@ -405,6 +405,37 @@ paths:
         "502": { $ref: "#/components/responses/Error" }
         "504": { $ref: "#/components/responses/Error" }
 
+  /syncs/{id}/discover:
+    parameters:
+      - { $ref: "#/components/parameters/SyncId" }
+      - { $ref: "#/components/parameters/TenantId" }
+    post:
+      summary: List what a saved sync's origin can sync
+      description: |
+        The list of `POST /sources/discover`, read with the sync's stored
+        source (secrets included, nothing to send again): every table,
+        collection or topic the sync could map, those it maps included. No
+        body. Creates and stores nothing, and leaves the sync as it is.
+        Bounded by `SOURCE_PROBE_TIMEOUT_SECS`.
+      responses:
+        "200":
+          description: The collections.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  collections:
+                    type: array
+                    items: { $ref: "#/components/schemas/CollectionInfo" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+        "504": { $ref: "#/components/responses/Error" }
+
   /syncs/{id}/pause:
     parameters:
       - { $ref: "#/components/parameters/SyncId" }

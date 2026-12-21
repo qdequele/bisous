@@ -1252,6 +1252,60 @@ async fn a_saved_sync_is_checked_with_its_stored_source_and_mappings() {
     }
 }
 
+/// A saved sync's origin is listed with its stored source: every
+/// collection it could map, under its own id. Only its tenant may ask,
+/// nothing is stored and no secret comes back.
+#[tokio::test]
+async fn a_saved_sync_lists_its_origin_with_its_stored_source() {
+    let a = app(locked());
+    let id = create(&a, &lab("team-a"), "held").await;
+    let uri = format!("/syncs/{id}/discover");
+    let before = a.store.get_sync(Some("team-a"), &id).await.unwrap();
+    *a.probe.collections.lock().unwrap() = Some(vec![
+        CollectionInfo {
+            name: "public.items".into(),
+            key: vec!["id".into()],
+            fields: vec![],
+            estimated_rows: Some(3),
+        },
+        CollectionInfo {
+            name: "public.orders".into(),
+            key: vec!["id".into()],
+            fields: vec![],
+            estimated_rows: None,
+        },
+    ]);
+
+    let (status, body) = call(&a.router, "POST", &uri, &lab("team-a"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let names: Vec<&str> = body["collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["public.items", "public.orders"], "{body}");
+    assert_no_secret(&body);
+    assert!(
+        a.probe.discovered_for.lock().unwrap().contains(&id),
+        "listed under the sync's own id"
+    );
+    let after = a.store.get_sync(Some("team-a"), &id).await.unwrap();
+    assert_eq!(format!("{before:?}"), format!("{after:?}"));
+
+    for (uri, headers) in [
+        (uri.clone(), lab("team-b")),
+        ("/syncs/nope/discover".to_owned(), lab("team-a")),
+    ] {
+        let (status, body) = call(&a.router, "POST", &uri, &headers, None).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::NOT_FOUND, Some("not_found")),
+            "{uri}"
+        );
+    }
+}
+
 /// The setup UI tests the connection before the tables are picked: a check
 /// without streams passes on a healthy origin; with streams the tables are
 /// checked; a sync without streams is still refused.

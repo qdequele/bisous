@@ -54,6 +54,9 @@ All notable changes to meili-connect are listed here. The format follows
 
 ### Added
 
+- `POST /syncs/{id}/discover`: what a saved sync's origin can sync, listed
+  with its stored source, so a client can offer every table without sending
+  the credentials again.
 - `POST /syncs/{id}/check`: the pre-flight checks of a saved sync, run as
   the sync runs (its stored source with its secrets, its mappings, its own
   replication slot and publication names). A sync held on its source said
