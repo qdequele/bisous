@@ -256,6 +256,37 @@ pub async fn discover_source(
     Ok(Json(json!({ "collections": collections })))
 }
 
+/// What the origin of a saved sync can sync, listed with its stored source
+/// (secrets included, nothing to send again): the tables, collections or
+/// topics the sync could map, mapped or not. Creates and stores nothing.
+pub async fn discover_sync(
+    State(state): State<AppState>,
+    scope: Scope,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let SyncRow::Readable(stored) = owned(&state, &scope, &id).await? else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "sync_unreadable",
+            UNREADABLE,
+        ));
+    };
+    let _slot = state.probes.try_acquire(scope.tenant())?;
+    let spec = &stored.spec;
+    let collections = tokio::time::timeout(state.probe_timeout, async {
+        // Unvetted: `discover` vets the endpoints before it connects.
+        let mut source = state
+            .manager
+            .guarded_sources(spec)
+            .build(&spec.id, &spec.source, &spec.streams)
+            .map_err(|e| source_error(&e))?;
+        source.discover().await.map_err(|e| source_error(&e))
+    })
+    .await
+    .map_err(|_| probe_timeout(&state))??;
+    Ok(Json(json!({ "collections": collections })))
+}
+
 /// What a tenant puts in its DynamoDB role's trust policy: the external ID
 /// this server assumes the role with for it, and the server's principal.
 pub async fn dynamodb_trust(State(state): State<AppState>, scope: Scope) -> ApiResult<Json<Value>> {
